@@ -20,6 +20,13 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
+  function cleanDriverDisplayName(name) {
+    const raw = String(name || "").trim();
+    if (!raw) return "";
+    const cleaned = raw.replace(/\s*\d+\s*$/, "").trim();
+    return cleaned || raw;
+  }
+
   function roundRectPath(ctx, x, y, w, h, r) {
     const rr = Math.min(r, w / 2, h / 2);
     ctx.beginPath();
@@ -482,6 +489,7 @@
     const layout = isGt3 ? (opts.layout || "split") : "ladder";
     const colorMode = opts.colorMode || "manufacturer"; // "manufacturer" | "class"
     const showSub = opts.showSubScores !== false;
+    const showLogos = opts.showManufacturerLogos !== false;
 
     const { drivers, effectiveWeights: ew } = computeOnTrackPowerRanking(
       ev,
@@ -695,10 +703,12 @@
       ctx.fillText(String(displayRank), pLeft + (compact ? 28 : 34), rowY + rowH / 2 + 1);
       ctx.restore();
 
-      // 2. Official Manufacturer Logo PNG
-      drawManufacturerBadge(ctx, make.id, pLeft + (compact ? 72 : 86), rowY + rowH / 2, () => {
-        renderEorImsaCanvas(canvas, opts);
-      });
+      // 2. Official Manufacturer Logo PNG (toggleable)
+      if (showLogos) {
+        drawManufacturerBadge(ctx, make.id, pLeft + (compact ? 72 : 86), rowY + rowH / 2, () => {
+          renderEorImsaCanvas(canvas, opts);
+        });
+      }
 
       const scoreRightX = pLeft + pWidth - (compact ? 18 : 22);
       const scoreReserve = compact ? 86 : 108;
@@ -729,7 +739,7 @@
         nameMaxRight = sx - 10;
       }
 
-      let nameStartX = pLeft + (compact ? 108 : 128);
+      let nameStartX = pLeft + (showLogos ? (compact ? 108 : 128) : (compact ? 58 : 70));
       if (sec.showClassTag) {
         const cLbl = d.current_class === "GTD Pro" ? "PRO" : d.current_class === "GTD" ? "GTD" : "UNASSG";
         const cw = drawPill(
@@ -769,7 +779,7 @@
         ? "italic 800 21px 'Segoe UI', 'Arial', sans-serif"
         : "italic 800 25px 'Segoe UI', 'Arial', sans-serif";
       ctx.fillStyle = "#ffffff";
-      const driverUpper = String(d.driver_name || "").toUpperCase();
+      const driverUpper = cleanDriverDisplayName(d.driver_name).toUpperCase();
       const drawnName = truncateText(
         ctx,
         driverUpper,
@@ -1153,7 +1163,7 @@
       }
       ctx.font = "700 15px 'Segoe UI', system-ui, sans-serif";
       ctx.fillStyle = "#f8fafc";
-      const drawn = truncateText(ctx, d.driver_name, Math.max(80, 330 - tagW));
+      const drawn = truncateText(ctx, cleanDriverDisplayName(d.driver_name), Math.max(80, 330 - tagW));
       ctx.fillText(drawn, padX + 64, y + 20);
       if (lowTag) {
         const nw = ctx.measureText(drawn).width;
@@ -1268,7 +1278,7 @@
         }
         ctx.font = "700 14.5px 'Segoe UI', system-ui, sans-serif";
         ctx.fillStyle = "#f8fafc";
-        const drawn = truncateText(ctx, d.driver_name, Math.max(80, colW - 180 - tagW));
+        const drawn = truncateText(ctx, cleanDriverDisplayName(d.driver_name), Math.max(80, colW - 180 - tagW));
         ctx.fillText(drawn, col.x + 56, y + 20);
         if (lowTag) {
           const nw = ctx.measureText(drawn).width;
@@ -1301,5 +1311,15 @@
     }
   }
 
-  global.EORPowerRanking = { renderPowerRankingCanvas, computeOnTrackPowerRanking, detectManufacturer };
+  global.EORPowerRanking = {
+    renderPowerRankingCanvas,
+    computeOnTrackPowerRanking,
+    detectManufacturer,
+    cleanDriverDisplayName,
+    ensureEorLogoLoaded,
+    drawManufacturerBadge,
+    roundRectPath,
+    truncateText,
+    drawPill,
+  };
 })(window);

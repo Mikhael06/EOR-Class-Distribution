@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import base64
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
+from app.awards import (
+    base_series_class_for_award,
+    evaluate_post_season_awards,
+    export_awards_csv,
+    export_awards_discord,
+    normalize_award_class,
+    resolve_manual_awards,
+)
 from app.database import Database
 from app.exporters import (
     export_discord_roster,
@@ -1277,3 +1286,496 @@ class DesktopAPI:
             return {"ok": True, "path": str(save_path)}
 
         return {"ok": True, "filename": safe_name, "size": len(png_bytes)}
+
+    # ── Post-Season Awards & Batch Season JSON Import ─────────────────────────
+
+    @staticmethod
+    def _natural_sort_key(text: str) -> list[Any]:
+        return [
+            int(tok) if tok.isdigit() else tok.lower()
+            for tok in re.split(r"(\d+)", text or "")
+        ]
+
+    def _import_batch_items(
+        self,
+        season_name: str,
+        items: list[tuple[str, str]],
+        series_class: str = "GT3",
+    ) -> dict[str, Any]:
+        """Batch-parse and auto-classify multiple iRacing JSON/CSV race files into a season."""
+        sclass = normalize_series_class(series_class)
+        if not items:
+            state = self.get_state(season_name, series_class=sclass)
+            state["batch_summary"] = {
+                "files_total": 0,
+                "files_imported": 0,
+                "files_skipped_duplicate": 0,
+                "files_skipped_quali": 0,
+                "errors": [],
+                "class_rounds_added": {"GTP": 0, "LMP2": 0, "GT3": 0},
+            }
+            return state
+
+        parsed_rows: list[tuple[str, Any]] = []
+        errors: list[str] = []
+        skipped_quali = 0
+
+        for fname, content in items:
+            try:
+                parsed = detect_and_parse_content(content, filename=fname)
+                if parsed.is_qualifying_only:
+                    skipped_quali += 1
+                    continue
+                if not parsed.entries:
+                    errors.append(f"{fname}: No driver entries found.")
+                    continue
+                parsed_rows.append((fname, parsed))
+            except Exception as exc:
+                errors.append(f"{fname}: {exc}")
+
+        # Order chronologically by event_date, then natural filename order (round1..round10)
+        parsed_rows.sort(
+            key=lambda pair: (
+                pair[1].event_date or "9999-99-99",
+                self._natural_sort_key(pair[0]),
+            )
+        )
+
+        # Build existing subsession_id lookup per class to prevent accidental duplicate imports
+        existing_subs: dict[str, set[str]] = {}
+        for cls in SERIES_CLASSES:
+            sess_list = self.db.list_sessions(
+                season_name, include_entries=False, session_type="race", series_class=cls
+            )
+            existing_subs[cls] = {
+                str(s.subsession_id) for s in sess_list if s.subsession_id
+            }
+
+        files_imported = 0
+        files_skipped_dup = 0
+        class_rounds_added = {"GTP": 0, "LMP2": 0, "GT3": 0}
+
+        for fname, parsed in parsed_rows:
+            buckets = split_entries_by_imsa_class(
+                parsed.entries, fallback_class=sclass
+            )
+            if not buckets:
+                errors.append(f"{fname}: No GTP, LMP2, or GT3 entries detected.")
+                continue
+
+            file_added_any = False
+            file_all_dup = True
+            for cls in ("GTP", "LMP2", "GT3"):
+                cls_entries = buckets.get(cls)
+                if not cls_entries:
+                    continue
+                if parsed.subsession_id and str(parsed.subsession_id) in existing_subs[cls]:
+                    continue
+                file_all_dup = False
+                rnd = self.db.next_round_number(season_name, "race", cls)
+                ename = (parsed.event_name or "").strip() or f"Round {rnd}"
+                self.db.add_session(
+                    RaceSession(
+                        id=None,
+                        season_name=season_name,
+                        round_number=rnd,
+                        event_name=ename,
+                        track_name=(parsed.track_name or "").strip(),
+                        event_date=(parsed.event_date or "").strip(),
+                        subsession_id=parsed.subsession_id,
+                        source_format=parsed.source_format,
+                        notes="Batch imported",
+                        included=True,
+                        session_type="race",
+                        series_class=cls,
+                        entries=cls_entries,
+                    )
+                )
+                if parsed.subsession_id:
+                    existing_subs[cls].add(str(parsed.subsession_id))
+                class_rounds_added[cls] += 1
+                file_added_any = True
+
+            if file_added_any:
+                files_imported += 1
+            elif file_all_dup:
+                files_skipped_dup += 1
+
+        state = self.get_state(season_name, series_class=sclass)
+        parts = [
+            f"{cnt} {cls}"
+            for cls, cnt in (
+                ("GTP", class_rounds_added["GTP"]),
+                ("LMP2", class_rounds_added["LMP2"]),
+                ("GT3", class_rounds_added["GT3"]),
+            )
+            if cnt > 0
+        ]
+        msg_bits: list[str] = []
+        if files_imported:
+            msg_bits.append(
+                f"Batch imported {files_imported} race file(s)"
+                + (f" ({' · '.join(parts)} rounds)" if parts else "")
+            )
+        if files_skipped_dup:
+            msg_bits.append(f"{files_skipped_dup} duplicate(s) skipped")
+        if skipped_quali:
+            msg_bits.append(f"{skipped_quali} quali-only skipped")
+        if errors:
+            msg_bits.append(f"{len(errors)} error(s)")
+
+        state["import_message"] = (
+            " · ".join(msg_bits) if msg_bits else "No new race files were imported."
+        )
+        state["batch_summary"] = {
+            "files_total": len(items),
+            "files_imported": files_imported,
+            "files_skipped_duplicate": files_skipped_dup,
+            "files_skipped_quali": skipped_quali,
+            "errors": errors,
+            "class_rounds_added": class_rounds_added,
+        }
+        return state
+
+    def pick_and_import_batch_files(
+        self, season_name: str, series_class: str = "GT3"
+    ) -> dict[str, Any]:
+        """Open a multi-select OS file picker to batch-import an entire season of iRacing JSON/CSV files."""
+        if self._window is None:
+            return {"cancelled": True, "error": "Native file dialog unavailable in headless mode."}
+
+        import webview
+
+        file_types = ("iRacing Results (*.json;*.csv)", "All files (*.*)")
+        selected = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            allow_multiple=True,
+            file_types=file_types,
+        )
+        if not selected:
+            return {"cancelled": True}
+
+        paths = list(selected) if isinstance(selected, (list, tuple)) else [str(selected)]
+        items: list[tuple[str, str]] = []
+        for p in paths:
+            fp = Path(p)
+            items.append((fp.name, fp.read_text(encoding="utf-8-sig", errors="replace")))
+        result = self._import_batch_items(season_name, items, series_class=series_class)
+        result["cancelled"] = False
+        return result
+
+    def import_batch_dropped_files(
+        self,
+        season_name: str,
+        files: list[dict[str, str]],
+        series_class: str = "GT3",
+    ) -> dict[str, Any]:
+        """Batch-import multiple dropped JSON/CSV files passed from the frontend."""
+        items: list[tuple[str, str]] = [
+            (str(f.get("filename") or "race.json"), str(f.get("content") or ""))
+            for f in (files or [])
+            if isinstance(f, dict)
+        ]
+        return self._import_batch_items(season_name, items, series_class=series_class)
+
+    def get_awards(
+        self,
+        season_name: str,
+        award_class: str = "GTP",
+        min_races: Optional[int] = None,
+        respect_inactive: bool = True,
+    ) -> dict[str, Any]:
+        """Compute Post-Season Awards for the requested season and class scope."""
+        aclass = normalize_award_class(award_class)
+        base_cls = base_series_class_for_award(aclass)
+        sessions = self.db.list_sessions(
+            season_name, include_entries=True, session_type="race", series_class=base_cls
+        )
+        profiles = self.db.get_driver_profiles(season_name, series_class=base_cls)
+
+        gt3_class_map: Optional[dict[str, str]] = None
+        if aclass in ("GTD Pro", "GTD") and sessions:
+            cfg = self.db.get_config(season_name, series_class="GT3")
+            ev = evaluate_season(sessions, profiles, cfg, season_name=season_name)
+            gt3_class_map = {
+                d["driver_key"]: d["assigned_class"] for d in ev.get("drivers", [])
+            }
+
+        saved_manual = self.db.get_manual_awards(season_name, aclass)
+        podium_positions: dict[str, int] = {}
+        for pos_num, field_key in (
+            (1, "first_place_key"),
+            (2, "second_place_key"),
+            (3, "third_place_key"),
+        ):
+            dk = str(saved_manual.get(field_key) or "").strip()
+            if dk and dk not in podium_positions:
+                podium_positions[dk] = pos_num
+        podium_keys = set(podium_positions.keys())
+
+        finish_overrides = self.db.get_awards_order_overrides_for_sessions(
+            [s.id for s in sessions if s.id is not None]
+        )
+
+        result = evaluate_post_season_awards(
+            sessions,
+            profiles,
+            award_class=aclass,
+            min_races=min_races,
+            respect_inactive=bool(respect_inactive),
+            gt3_class_map=gt3_class_map,
+            podium_keys=podium_keys,
+            podium_positions=podium_positions,
+            finish_overrides=finish_overrides,
+            season_name=season_name,
+        )
+
+        # Build participating-driver lookup (all drivers who raced in this class, even if marked inactive)
+        # so manual dropdowns always let stewards pick any participating driver.
+        if respect_inactive:
+            all_part_eval = evaluate_post_season_awards(
+                sessions,
+                profiles,
+                award_class=aclass,
+                min_races=1,
+                respect_inactive=False,
+                gt3_class_map=gt3_class_map,
+                podium_keys=podium_keys,
+                podium_positions=podium_positions,
+                finish_overrides=finish_overrides,
+                season_name=season_name,
+            )
+            participating_pool = all_part_eval.get("drivers", [])
+        else:
+            participating_pool = result.get("drivers", [])
+
+        result["manual_awards"] = resolve_manual_awards(
+            saved_manual, participating_pool, min_races=result["min_races"]
+        )
+        result["participating_drivers"] = sorted(
+            [
+                {
+                    "driver_key": d["driver_key"],
+                    "driver_name": d["driver_name"],
+                    "car_name": d.get("car_name") or "",
+                    "races_count": d.get("races_count", 0),
+                    "wins": d.get("wins", 0),
+                    "poles": d.get("poles", 0),
+                    "podiums": d.get("podiums", 0),
+                }
+                for d in participating_pool
+            ],
+            key=lambda d: d["driver_name"].lower(),
+        )
+
+        # Include class session counts across all 3 base classes (for class switcher pills)
+        raw_counts = self.db.get_class_session_counts(season_name, "race")
+        result["class_counts"] = {
+            "GTP": raw_counts.get("GTP", 0),
+            "LMP2": raw_counts.get("LMP2", 0),
+            "GT3": raw_counts.get("GT3", 0),
+            "GTD Pro": raw_counts.get("GT3", 0),
+            "GTD": raw_counts.get("GT3", 0),
+        }
+        result["base_sessions"] = [
+            {
+                "id": s.id,
+                "round_number": s.round_number,
+                "event_name": s.event_name,
+                "track_name": s.track_name,
+                "event_date": s.event_date,
+                "included": s.included,
+                "entry_count": len(s.entries),
+                "has_override": bool(s.id in finish_overrides),
+                "override_note": finish_overrides[s.id]["note"] if s.id in finish_overrides else "",
+            }
+            for s in sessions
+        ]
+        result["override_count"] = len(finish_overrides)
+        return result
+
+    def get_awards_session_override(
+        self, season_name: str, session_id: int
+    ) -> dict[str, Any]:
+        """Return a session's official entries ordered by any saved awards-only override for drag-to-reorder editing."""
+        sess = self.db.get_session(int(session_id))
+        if not sess:
+            raise ValueError("Session not found.")
+        profiles = self.db.get_driver_profiles(
+            season_name, series_class=normalize_series_class(sess.series_class)
+        )
+        override = self.db.get_awards_order_override(int(session_id))
+
+        # Compute official densely ranked 1..N positions
+        official_sorted = sorted(
+            sess.entries,
+            key=lambda e: (e.finish_pos if e.finish_pos is not None else 9999, e.driver_name.lower()),
+        )
+        official_pos_map = {
+            e.driver_key: idx for idx, e in enumerate(official_sorted, start=1)
+        }
+
+        if override and override.get("finish_order"):
+            order_map = {
+                dk: idx for idx, dk in enumerate(override["finish_order"], start=1)
+            }
+            display_sorted = sorted(
+                official_sorted,
+                key=lambda e: (
+                    order_map.get(e.driver_key, 9999),
+                    official_pos_map[e.driver_key],
+                ),
+            )
+            has_override = True
+            note = override.get("note", "")
+        else:
+            display_sorted = official_sorted
+            has_override = False
+            note = ""
+
+        entries_out = []
+        for idx, e in enumerate(display_sorted, start=1):
+            prof = profiles.get(e.driver_key)
+            entries_out.append(
+                {
+                    "driver_key": e.driver_key,
+                    "driver_name": prof.driver_name if prof else e.driver_name,
+                    "car_name": e.car_name,
+                    "league_class": prof.current_league_class if prof else None,
+                    "active": prof.active if prof else True,
+                    "start_pos": e.start_pos,
+                    "official_finish_pos": official_pos_map[e.driver_key],
+                    "current_finish_pos": idx,
+                    "incidents": int(e.incidents or 0),
+                    "laps_completed": int(e.laps_completed or 0),
+                }
+            )
+
+        return {
+            "session_id": sess.id,
+            "round_number": sess.round_number,
+            "event_name": sess.event_name,
+            "track_name": sess.track_name,
+            "event_date": sess.event_date,
+            "series_class": normalize_series_class(sess.series_class),
+            "has_override": has_override,
+            "note": note,
+            "entries": entries_out,
+        }
+
+    def save_awards_session_override(
+        self,
+        season_name: str,
+        session_id: int,
+        finish_order: list[str],
+        note: str = "",
+        award_class: str = "GTP",
+        min_races: Optional[int] = None,
+        respect_inactive: bool = True,
+    ) -> dict[str, Any]:
+        """Save an awards-only finishing-order override (if identical to official order & no note, clears override)."""
+        sess = self.db.get_session(int(session_id))
+        if not sess:
+            raise ValueError("Session not found.")
+        official_keys = [
+            e.driver_key
+            for e in sorted(
+                sess.entries,
+                key=lambda e: (e.finish_pos if e.finish_pos is not None else 9999, e.driver_name.lower()),
+            )
+        ]
+        cleaned_order = [str(k).strip() for k in (finish_order or []) if str(k or "").strip()]
+        if cleaned_order == official_keys and not str(note or "").strip():
+            self.db.clear_awards_order_override(int(session_id))
+        else:
+            self.db.save_awards_order_override(int(session_id), cleaned_order, note=note)
+        return self.get_awards(
+            season_name,
+            award_class=award_class,
+            min_races=min_races,
+            respect_inactive=respect_inactive,
+        )
+
+    def clear_awards_session_override(
+        self,
+        season_name: str,
+        session_id: int,
+        award_class: str = "GTP",
+        min_races: Optional[int] = None,
+        respect_inactive: bool = True,
+    ) -> dict[str, Any]:
+        """Revert one round back to its official iRacing finishing order for awards."""
+        self.db.clear_awards_order_override(int(session_id))
+        return self.get_awards(
+            season_name,
+            award_class=award_class,
+            min_races=min_races,
+            respect_inactive=respect_inactive,
+        )
+
+    def save_manual_awards(
+        self,
+        season_name: str,
+        award_class: str,
+        manual_awards: dict[str, Any],
+        min_races: Optional[int] = None,
+        respect_inactive: bool = True,
+    ) -> dict[str, Any]:
+        """Persist manual championship & special award selections and return updated awards data."""
+        aclass = normalize_award_class(award_class)
+        cleaned = dict(manual_awards or {})
+        podium_set = {
+            str(cleaned.get(k) or "").strip()
+            for k in ("first_place_key", "second_place_key", "third_place_key")
+            if str(cleaned.get(k) or "").strip()
+        }
+        if str(cleaned.get("best_of_rest_key") or "").strip() in podium_set:
+            cleaned["best_of_rest_key"] = ""
+        self.db.save_manual_awards(season_name, aclass, cleaned)
+        return self.get_awards(
+            season_name,
+            award_class=aclass,
+            min_races=min_races,
+            respect_inactive=respect_inactive,
+        )
+
+    def export_awards(
+        self,
+        season_name: str,
+        fmt: str = "discord",
+        award_class: str = "GTP",
+        min_races: Optional[int] = None,
+        respect_inactive: bool = True,
+    ) -> dict[str, Any]:
+        """Export Post-Season Awards report to Discord markdown text or CSV file."""
+        awards_data = self.get_awards(
+            season_name,
+            award_class=award_class,
+            min_races=min_races,
+            respect_inactive=respect_inactive,
+        )
+        if fmt == "discord":
+            return {"ok": True, "text": export_awards_discord(awards_data)}
+
+        content = export_awards_csv(awards_data)
+        safe_season = "".join(
+            c if c.isalnum() or c in ("-", "_") else "_" for c in season_name
+        )
+        safe_cls = awards_data["award_class"].replace(" ", "_")
+        default_name = f"EOR_{safe_cls}_PostSeason_Awards_{safe_season}.csv"
+
+        if self._window is not None:
+            import webview
+
+            dest = self._window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                save_filename=default_name,
+                file_types=("CSV files (*.csv)",),
+            )
+            if not dest:
+                return {"ok": False, "cancelled": True}
+            save_path = Path(dest[0] if isinstance(dest, (list, tuple)) else str(dest))
+            save_path.write_text(content, encoding="utf-8")
+            return {"ok": True, "path": str(save_path)}
+
+        return {"ok": True, "filename": default_name, "content": content}

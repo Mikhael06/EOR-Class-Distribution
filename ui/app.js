@@ -1,7 +1,7 @@
 /* EOR GTD Distribution — Interactive Desktop Frontend */
 
 const state = {
-  workspace: "season", // "season" | "preseason"
+  workspace: "season", // "season" | "preseason" | "awards"
   activeClass: "GT3", // "GT3" | "LMP2" | "GTP"
   classCounts: { GT3: 0, LMP2: 0, GTP: 0 },
   seasons: [],
@@ -29,6 +29,18 @@ const state = {
   psSortAsc: true,
   sortField: "rank",
   sortAsc: true,
+  awardsClass: "GTP",
+  awardsMinRaces: 1,
+  awardsRespectInactive: true,
+  awardsData: null,
+  awardsTab: "matrix", // "matrix" | "p1" | "clincher" | "surgeon" | "infiltrator" | "mr_consistent"
+  awardsSearch: "",
+  awardsFilter: "all", // "all" | "eligible"
+  awardsSortField: "wins",
+  awardsSortAsc: false,
+  awardsOverrideSessionId: null,
+  awardsOverrideEntries: [],
+  awardsOverrideDragKey: null,
   importPreview: null,
   activeDriverKey: null,
   activeSessionId: null,
@@ -163,6 +175,10 @@ function applyFullState(data) {
   }
   renderPreseasonSessionsTab();
 
+  if (state.workspace === "awards") {
+    refreshAwards();
+  }
+
   if (data.import_message) {
     showToast(data.import_message, "success");
   }
@@ -177,7 +193,12 @@ function syncClassChrome() {
   if ($("pillClassLMP2")) $("pillClassLMP2").textContent = String(counts.LMP2 ?? 0);
   if ($("pillClassGTP")) $("pillClassGTP").textContent = String(counts.GTP ?? 0);
 
-  const activeView = state.workspace === "preseason" ? "preseason" : cls;
+  const activeView =
+    state.workspace === "awards"
+      ? "awards"
+      : state.workspace === "preseason"
+        ? "preseason"
+        : cls;
   document.querySelectorAll("#workspaceModeSwitch .mode-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === activeView);
   });
@@ -188,11 +209,13 @@ function syncClassChrome() {
   $("distChartLegend").classList.toggle("hidden", !gt3);
 
   $("brandSubtitle").textContent =
-    state.workspace === "preseason"
-      ? "Elbows Out Racing · Pre-Season Testing Ballpark"
-      : gt3
-        ? "Elbows Out Racing · Benchmark & Power Rankings"
-        : `Elbows Out Racing · ${cls} Rack & Stack Power Rankings`;
+    state.workspace === "awards"
+      ? "Elbows Out Racing · Post-Season Awards"
+      : state.workspace === "preseason"
+        ? "Elbows Out Racing · Pre-Season Testing Ballpark"
+        : gt3
+          ? "Elbows Out Racing · Benchmark & Power Rankings"
+          : `Elbows Out Racing · ${cls} Rack & Stack Power Rankings`;
 
   $("distChartTitle").textContent = gt3
     ? "Driver Score Distribution & Benchmark Score"
@@ -399,6 +422,19 @@ function updateWeightVisuals(cfg) {
   $("wbFinish").style.width = `${pf}%`;
   $("wbRacecraft").style.width = `${pr}%`;
   $("wbIrating").style.width = `${pi}%`;
+
+  const irOn = wi > 0;
+  if (irOn) {
+    try { localStorage.setItem("eor_last_irating_weight", String(Math.round(wi))); } catch (_) {}
+  }
+  const irToggle = $("toggleIncludeIrating");
+  if (irToggle) {
+    irToggle.checked = irOn;
+    $("irToggleState").textContent = irOn ? "ON" : "OFF";
+    $("irToggleWrap").classList.toggle("is-on", irOn);
+  }
+  const irSliderGrp = $("iratingSliderGroup");
+  if (irSliderGrp) irSliderGrp.classList.toggle("is-muted", !irOn);
 }
 
 function readConfigFromControls() {
@@ -1265,12 +1301,35 @@ function renderSessionsTab() {
   });
 }
 
-// ── Class & Workspace Switcher (GT3 / LMP2 / GTP / Pre-Season) ───────────────
+// ── Class & Workspace Switcher (GT3 / LMP2 / GTP / Pre-Season / Awards) ──────
 
 async function switchView(view) {
+  if (view === "awards") {
+    state.workspace = "awards";
+    $("seasonWorkspace").classList.add("hidden");
+    $("preseasonWorkspace").classList.add("hidden");
+    $("awardsWorkspace").classList.remove("hidden");
+    $("btnImportLabel").textContent = "+ Upload Season JSONs";
+    $("btnLoadSample").textContent = "Load Demo Season";
+
+    // Auto-select a class with uploaded races if current awardsClass has 0 rounds
+    const counts = state.classCounts || {};
+    const curBase = state.awardsClass === "GTD Pro" || state.awardsClass === "GTD" ? "GT3" : state.awardsClass;
+    if ((counts[curBase] || 0) === 0) {
+      if ((counts.GTP || 0) > 0) state.awardsClass = "GTP";
+      else if ((counts.LMP2 || 0) > 0) state.awardsClass = "LMP2";
+      else if ((counts.GT3 || 0) > 0) state.awardsClass = "GT3";
+    }
+
+    syncClassChrome();
+    await refreshAwards();
+    return;
+  }
+
   if (view === "preseason") {
     state.workspace = "preseason";
     $("seasonWorkspace").classList.add("hidden");
+    $("awardsWorkspace").classList.add("hidden");
     $("preseasonWorkspace").classList.remove("hidden");
     $("btnImportLabel").textContent = "+ Import Testing Session";
     $("btnLoadSample").textContent = "Load Sample Test";
@@ -1290,6 +1349,7 @@ async function switchView(view) {
   state.activeClass = nextClass;
   $("seasonWorkspace").classList.remove("hidden");
   $("preseasonWorkspace").classList.add("hidden");
+  $("awardsWorkspace").classList.add("hidden");
   $("btnImportLabel").textContent = "+ Import iRacing CSV / JSON";
   $("btnLoadSample").textContent = "Load Demo Season";
 
@@ -1313,6 +1373,968 @@ async function switchView(view) {
   });
 }
 
+// ── Post-Season Awards Engine UI ─────────────────────────────────────────────
+
+async function refreshAwards() {
+  if (!api()) return;
+  try {
+    const data = await api().get_awards(
+      state.activeSeason,
+      state.awardsClass,
+      state.awardsMinRaces,
+      state.awardsRespectInactive
+    );
+    state.awardsData = data;
+    state.awardsClass = data.award_class;
+    state.awardsMinRaces = data.min_races;
+    renderAwards(data);
+  } catch (err) {
+    showToast(`Failed to compute post-season awards: ${err}`, "error");
+  }
+}
+
+async function triggerBatchSeasonUpload() {
+  try {
+    const res = await api().pick_and_import_batch_files(state.activeSeason, state.activeClass);
+    if (!res || res.cancelled) return;
+    applyFullState(res);
+    // If new GTP/LMP2/GT3 rounds were added and current awardsClass has 0 rounds, jump to an added class
+    const added = (res.batch_summary && res.batch_summary.class_rounds_added) || {};
+    const curBase = state.awardsClass === "GTD Pro" || state.awardsClass === "GTD" ? "GT3" : state.awardsClass;
+    if ((res.class_counts?.[curBase] || 0) === 0) {
+      if (added.GTP > 0) state.awardsClass = "GTP";
+      else if (added.LMP2 > 0) state.awardsClass = "LMP2";
+      else if (added.GT3 > 0) state.awardsClass = "GT3";
+    }
+    if (res.batch_summary && res.batch_summary.errors && res.batch_summary.errors.length) {
+      showToast(`Some files had issues: ${res.batch_summary.errors[0]}`, "error");
+    }
+    if (state.workspace === "awards") {
+      await refreshAwards();
+    }
+  } catch (err) {
+    showToast(`Batch upload failed: ${err}`, "error");
+  }
+}
+
+async function handleBatchDroppedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  try {
+    const payloads = await Promise.all(
+      files.map(
+        (file) =>
+          new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () =>
+              resolve({ filename: file.name, content: String(reader.result || "") });
+            reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+            reader.readAsText(file);
+          })
+      )
+    );
+    const res = await api().import_batch_dropped_files(
+      state.activeSeason,
+      payloads,
+      state.activeClass
+    );
+    applyFullState(res);
+    const added = (res.batch_summary && res.batch_summary.class_rounds_added) || {};
+    const curBase = state.awardsClass === "GTD Pro" || state.awardsClass === "GTD" ? "GT3" : state.awardsClass;
+    if ((res.class_counts?.[curBase] || 0) === 0) {
+      if (added.GTP > 0) state.awardsClass = "GTP";
+      else if (added.LMP2 > 0) state.awardsClass = "LMP2";
+      else if (added.GT3 > 0) state.awardsClass = "GT3";
+    }
+    if (res.batch_summary && res.batch_summary.errors && res.batch_summary.errors.length) {
+      showToast(`Some dropped files failed: ${res.batch_summary.errors[0]}`, "error");
+    }
+    if (state.workspace === "awards") {
+      await refreshAwards();
+    }
+  } catch (err) {
+    showToast(`Batch drop import failed: ${err}`, "error");
+  }
+}
+
+function renderAwards(data) {
+  if (!data) return;
+  const counts = data.class_counts || {};
+  const totalRaces = data.total_races || 0;
+  const maxRaces = Math.max(1, totalRaces);
+  const minRaces = Math.max(1, Math.min(data.min_races || 1, maxRaces));
+  const aclass = data.award_class || "GTP";
+  const summary = data.summary || {};
+
+  // Update class switcher pills & active state
+  $("awardsActiveClassBadge").textContent = aclass;
+  if ($("awPillGTP")) $("awPillGTP").textContent = String(counts.GTP ?? 0);
+  if ($("awPillLMP2")) $("awPillLMP2").textContent = String(counts.LMP2 ?? 0);
+  if ($("awPillGT3")) $("awPillGT3").textContent = String(counts.GT3 ?? 0);
+  if ($("awPillGTDPro")) $("awPillGTDPro").textContent = String(counts["GTD Pro"] ?? 0);
+  if ($("awPillGTD")) $("awPillGTD").textContent = String(counts.GTD ?? 0);
+
+  document.querySelectorAll("#awardsClassButtons .award-cls-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.awardClass === aclass);
+  });
+
+  $("awardsClassHint").textContent =
+    aclass === "GTD Pro" || aclass === "GTD"
+      ? `Filters GT3 races to ${aclass} drivers (from League Roster / projected class) and re-ranks Start & Finish positions within ${aclass}.`
+      : `Calculates all 5 post-season awards from included ${aclass} race sessions.`;
+
+  // Update Min Races slider (scales strictly 1..X where X = uploaded/included races)
+  const slider = $("awardsMinRacesSlider");
+  slider.min = "1";
+  slider.max = String(maxRaces);
+  slider.value = String(minRaces);
+  slider.disabled = totalRaces <= 1;
+
+  $("awardsMinRacesVal").textContent = String(minRaces);
+  $("awardsMinRacesMax").textContent = `of ${totalRaces}`;
+  $("awardsMinRacesBadge").textContent = `${minRaces} / ${totalRaces}`;
+  $("awardsSliderMaxTick").textContent = `${maxRaces} ${maxRaces === 1 ? "race" : "races"}`;
+  $("awardsRespectInactive").checked = Boolean(data.respect_inactive);
+
+  const halfVal = Math.max(1, Math.ceil(totalRaces / 2));
+  $("btnAwardsMinHalf").textContent = `Half (${halfVal})`;
+  $("btnAwardsMinAll").textContent = `All (${maxRaces})`;
+
+  $("awardsEligibilityNote").innerHTML = totalRaces
+    ? `<strong>${summary.eligible_drivers ?? 0}</strong> of <strong>${summary.total_drivers ?? 0}</strong> drivers eligible (≥ ${minRaces} ${minRaces === 1 ? "race" : "races"}) · ${summary.ineligible_drivers ?? 0} disqualified.<br><span style="color:var(--text-dim);">Applies to ALL awards (including P1 &amp; Clincher). Top-3 podium drivers are also ineligible for Surgeon, Infiltrator, Mr./Mrs. Consistent &amp; Best-of-the-Rest.</span>`
+    : `Upload season race JSONs to configure minimum attendance (1 to total races).`;
+
+  // Stage header
+  const ovCount = data.override_count || 0;
+  $("awardsStageTitle").textContent = `${data.season_name || state.activeSeason} · ${aclass}`;
+  $("awardsStageMeta").textContent = `${totalRaces} included ${totalRaces === 1 ? "race" : "races"} · ${summary.total_drivers ?? 0} drivers · Min ${minRaces} race(s) for all awards${ovCount ? ` · ${ovCount} result override${ovCount === 1 ? "" : "s"}` : ""}`;
+
+  // Sidebar rounds list (allows toggling individual rounds on/off right in Awards)
+  renderAwardsRoundsList(data.base_sessions || [], data.base_series_class || "GTP");
+
+  const hasData = totalRaces > 0 && (data.drivers || []).length > 0;
+  $("awardsEmptyState").classList.toggle("hidden", hasData);
+  $("awardsManualPanel").classList.toggle("hidden", !hasData);
+  $("awardsCardsGrid").classList.toggle("hidden", !hasData);
+  $("awardsDetailPanel").classList.toggle("hidden", !hasData);
+
+  if (!hasData) {
+    $("awardsEmptyTitle").textContent = `No Included Race Data for ${aclass} Yet`;
+    $("awardsEmptyDesc").textContent =
+      aclass === "GTD Pro" || aclass === "GTD"
+        ? `Import GT3 race JSONs (or assign drivers to ${aclass} in League Roster) to evaluate ${aclass} awards.`
+        : `Upload your season's iRacing JSON (or CSV) race files in one batch, or switch to a class with imported rounds.`;
+    return;
+  }
+
+  renderAwardsManualControls(data);
+  renderAwardsCards(data.awards || []);
+  renderAwardsDetailTable(data);
+}
+
+let manualAwardsSaveTimer = null;
+let manualAwardsBadgeTimer = null;
+
+function renderAwardsManualControls(data) {
+  const pool = data.participating_drivers || [];
+  const ma = data.manual_awards || {};
+  const podiumSet = new Set(
+    [ma.first_place_key, ma.second_place_key, ma.third_place_key].filter(Boolean)
+  );
+
+  const buildOptsHtml = (list) =>
+    `<option value="">— Select driver —</option>` +
+    list
+      .map((d) => {
+        const sub = [
+          `${d.races_count}r`,
+          d.wins ? `${d.wins}W` : null,
+          d.car_name ? d.car_name : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<option value="${escapeHtml(d.driver_key)}">${escapeHtml(d.driver_name)} (${escapeHtml(sub)})</option>`;
+      })
+      .join("");
+
+  const minReq = Math.max(1, Number(data.min_races || 1));
+  const fullOptsHtml = buildOptsHtml(pool);
+  const eligiblePool = pool.filter((d) => (d.races_count || 0) >= minReq);
+  const rookieOptsHtml = buildOptsHtml(eligiblePool);
+  const botrOptsHtml = buildOptsHtml(eligiblePool.filter((d) => !podiumSet.has(d.driver_key)));
+
+  const selectPairs = [
+    ["awManualFirst", ma.first_place_key || "", fullOptsHtml],
+    ["awManualSecond", ma.second_place_key || "", fullOptsHtml],
+    ["awManualThird", ma.third_place_key || "", fullOptsHtml],
+    ["awManualRookie", ma.rookie_of_year_key || "", rookieOptsHtml],
+    ["awManualBestOfRest", ma.best_of_rest_key || "", botrOptsHtml],
+  ];
+
+  for (const [id, val, html] of selectPairs) {
+    const sel = $(id);
+    if (!sel) continue;
+    sel.innerHTML = html;
+    sel.value = val;
+  }
+
+  const teamInput = $("awManualTeam");
+  if (teamInput && document.activeElement !== teamInput) {
+    teamInput.value = ma.team_champion || "";
+  }
+}
+
+function readManualAwardsFromControls() {
+  return {
+    first_place_key: $("awManualFirst").value || "",
+    second_place_key: $("awManualSecond").value || "",
+    third_place_key: $("awManualThird").value || "",
+    team_champion: $("awManualTeam").value.trim(),
+    rookie_of_year_key: $("awManualRookie").value || "",
+    best_of_rest_key: $("awManualBestOfRest").value || "",
+  };
+}
+
+async function saveManualAwardsNow(silent = true) {
+  if (!api()) return;
+  try {
+    const payload = readManualAwardsFromControls();
+    const data = await api().save_manual_awards(
+      state.activeSeason,
+      state.awardsClass,
+      payload,
+      state.awardsMinRaces,
+      state.awardsRespectInactive
+    );
+    state.awardsData = data;
+    // Re-render cards, detail table, and Best-of-the-Rest dropdown live when Top-3 changes!
+    renderAwards(data);
+    const badge = $("awardsManualSavedBadge");
+    if (badge) {
+      badge.classList.remove("hidden");
+      clearTimeout(manualAwardsBadgeTimer);
+      manualAwardsBadgeTimer = setTimeout(() => badge.classList.add("hidden"), 1800);
+    }
+    if (!$("awardsGraphicModal").classList.contains("hidden")) {
+      renderAwardsGraphicPreview();
+    }
+    if (!silent) {
+      showToast("Saved Championship & Special Award selections.", "success");
+    }
+  } catch (err) {
+    showToast(`Failed to save manual awards: ${err}`, "error");
+  }
+}
+
+function scheduleManualAwardsSave() {
+  clearTimeout(manualAwardsSaveTimer);
+  manualAwardsSaveTimer = setTimeout(() => saveManualAwardsNow(true), 220);
+}
+
+function openAwardsGraphicStudio() {
+  if (!state.awardsData || !(state.awardsData.total_races > 0)) {
+    showToast("Upload season race JSONs first before exporting an Awards PNG.", "error");
+    return;
+  }
+  $("awPngTitleInput").placeholder = `Auto (${state.awardsData.award_class.toUpperCase()} POST-SEASON AWARDS — ${state.activeSeason.toUpperCase()})`;
+  openModal("awardsGraphicModal");
+  renderAwardsGraphicPreview();
+}
+
+function getAwardsGraphicRenderOptions() {
+  const theme = $("awPngThemeSelect").value || "imsa_class";
+  $("awPngColorWrap").style.display = theme === "imsa_class" ? "" : "none";
+  return {
+    awardsData: state.awardsData,
+    theme,
+    colorMode: $("awPngColorSelect").value || "manufacturer",
+    customTitle: $("awPngTitleInput").value.trim(),
+    includeStatAwards: $("awPngIncludeStats").checked,
+    showSubStats: $("awPngShowSub").checked,
+    showManufacturerLogos: $("awPngShowLogos").checked,
+  };
+}
+
+function renderAwardsGraphicPreview() {
+  const opts = getAwardsGraphicRenderOptions();
+  if (!opts.awardsData || !window.EORAwardsGraphic) return;
+  window.EORAwardsGraphic.renderPostSeasonAwardsCanvas($("awPrCanvas"), opts);
+}
+
+function renderAwardsRoundsList(baseSessions, baseClass) {
+  const list = $("awardsRoundsList");
+  const incCount = baseSessions.filter((s) => s.included).length;
+  $("awardsRoundsCountPill").textContent = String(incCount);
+
+  if (!baseSessions.length) {
+    list.innerHTML = `<div class="info-note">No ${escapeHtml(baseClass)} rounds imported in ${escapeHtml(state.activeSeason)} yet.</div>`;
+    return;
+  }
+
+  list.innerHTML = baseSessions
+    .map(
+      (s) => `
+      <div class="award-round-item ${s.included ? "" : "excluded"}" title="${escapeHtml(s.event_name)} (${s.event_date || "No date"})${s.override_note ? " · Override: " + escapeHtml(s.override_note) : ""}">
+        <input type="checkbox" class="aw-round-toggle" data-id="${s.id}" ${s.included ? "checked" : ""} />
+        <span class="award-round-text"><strong>R${s.round_number}</strong> ${escapeHtml(sessionTrackLabel(s))}</span>
+        <span class="award-round-sub">${s.entry_count}d</span>
+        <button type="button" class="award-round-override-btn ${s.has_override ? "has-override" : ""}" data-id="${s.id}" title="${s.has_override ? "Awards finish order overridden — click to edit or reset" : "Override post-race finishing order for Awards only"}">${s.has_override ? "⇅ ADJ" : "⇅"}</button>
+      </div>`
+    )
+    .join("");
+
+  list.querySelectorAll(".aw-round-toggle").forEach((cb) => {
+    cb.addEventListener("change", async () => {
+      try {
+        const res = await api().update_session(
+          state.activeSeason,
+          Number(cb.dataset.id),
+          { included: cb.checked },
+          state.activeClass
+        );
+        applyFullState(res);
+      } catch (err) {
+        showToast(`Failed to toggle round: ${err}`, "error");
+      }
+    });
+  });
+
+  list.querySelectorAll(".award-round-override-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openAwardsOverrideModal(Number(btn.dataset.id));
+    });
+  });
+}
+
+// ── Awards-Only Race Result Override (Drag-to-Reorder) ───────────────────────
+
+async function openAwardsOverrideModal(sessionId = null) {
+  const baseSessions = (state.awardsData && state.awardsData.base_sessions) || [];
+  if (!baseSessions.length) {
+    showToast("Upload season race JSONs first before overriding race results.", "error");
+    return;
+  }
+
+  const targetId = sessionId || baseSessions[0].id;
+  const sel = $("awOverrideSessionSelect");
+  sel.innerHTML = baseSessions
+    .map(
+      (s) =>
+        `<option value="${s.id}">Round ${s.round_number} — ${escapeHtml(sessionTrackLabel(s))}${s.has_override ? " ★ (Overridden)" : ""}</option>`
+    )
+    .join("");
+  sel.value = String(targetId);
+
+  openModal("awardsOverrideModal");
+  await loadAwardsOverrideSession(targetId);
+}
+
+async function loadAwardsOverrideSession(sessionId) {
+  try {
+    const data = await api().get_awards_session_override(state.activeSeason, Number(sessionId));
+    state.awardsOverrideSessionId = data.session_id;
+    state.awardsOverrideEntries = (data.entries || []).map((e) => ({ ...e }));
+    $("awOverrideNote").value = data.note || "";
+    $("awOverrideSub").textContent =
+      `Round ${data.round_number} (${data.series_class}) — ${data.track_name || data.event_name} · Drag drivers to re-order finishing positions (Awards Only)`;
+    renderAwardsOverrideList();
+  } catch (err) {
+    showToast(`Failed to load round results: ${err}`, "error");
+  }
+}
+
+function syncOverrideRowVisuals() {
+  const listEl = $("awOverrideList");
+  const rows = Array.from(listEl.querySelectorAll(".override-row"));
+  let movedCount = 0;
+
+  rows.forEach((row, idx) => {
+    row.dataset.index = String(idx);
+    const newPos = idx + 1;
+    const offPos = Number(row.dataset.officialPos || newPos);
+    const diff = offPos - newPos;
+    if (diff !== 0) movedCount++;
+
+    row.classList.toggle("is-moved", diff !== 0);
+    row.classList.toggle("is-p1", newPos === 1);
+
+    const posBadge = row.querySelector(".override-pos-badge");
+    if (posBadge) {
+      posBadge.textContent = `P${newPos}`;
+      posBadge.className = `override-pos-badge ${newPos === 1 ? "pos-1" : newPos === 2 ? "pos-2" : newPos === 3 ? "pos-3" : ""}`;
+    }
+
+    const deltaPill = row.querySelector(".override-delta-pill");
+    if (deltaPill) {
+      if (diff > 0) {
+        deltaPill.className = "override-delta-pill up";
+        deltaPill.textContent = `Official P${offPos} → P${newPos} (+${diff})`;
+        deltaPill.title = `Moved up from official P${offPos}`;
+      } else if (diff < 0) {
+        deltaPill.className = "override-delta-pill down";
+        deltaPill.textContent = `Official P${offPos} → P${newPos} (${diff})`;
+        deltaPill.title = `Dropped from official P${offPos}`;
+      } else {
+        deltaPill.className = "override-delta-pill same";
+        deltaPill.textContent = `Official P${offPos}`;
+        deltaPill.title = "Matches official iRacing finish";
+      }
+    }
+
+    const upBtn = row.querySelector(".btn-ov-up");
+    const downBtn = row.querySelector(".btn-ov-down");
+    if (upBtn) {
+      upBtn.dataset.index = String(idx);
+      upBtn.disabled = idx === 0;
+    }
+    if (downBtn) {
+      downBtn.dataset.index = String(idx);
+      downBtn.disabled = idx === rows.length - 1;
+    }
+  });
+
+  // Sync state.awardsOverrideEntries to match live DOM order
+  const byKey = new Map((state.awardsOverrideEntries || []).map((e) => [e.driver_key, e]));
+  state.awardsOverrideEntries = rows
+    .map((r) => byKey.get(r.dataset.driverKey))
+    .filter(Boolean);
+
+  $("awOverrideStatusText").innerHTML = movedCount
+    ? `<strong>${movedCount}</strong> position${movedCount === 1 ? "" : "s"} adjusted vs. official iRacing result · Drag any row to reorder further.`
+    : `Matches official iRacing finishing order · Drag any row up or down (or click ▲/▼) to apply a post-race penalty.`;
+}
+
+let awOverrideSavedTimer = null;
+let awOverrideNoteTimer = null;
+
+async function autoSaveAwardsOverride() {
+  if (!api() || !state.awardsOverrideSessionId) return;
+  try {
+    const orderKeys = (state.awardsOverrideEntries || []).map((e) => e.driver_key);
+    const note = $("awOverrideNote").value.trim();
+    const data = await api().save_awards_session_override(
+      state.activeSeason,
+      state.awardsOverrideSessionId,
+      orderKeys,
+      note,
+      state.awardsClass,
+      state.awardsMinRaces,
+      state.awardsRespectInactive
+    );
+    state.awardsData = data;
+    renderAwards(data);
+
+    // Keep the round switcher dropdown labels synced with ★ (Overridden)
+    const sel = $("awOverrideSessionSelect");
+    const curVal = String(state.awardsOverrideSessionId);
+    const baseSessions = data.base_sessions || [];
+    sel.innerHTML = baseSessions
+      .map(
+        (s) =>
+          `<option value="${s.id}">Round ${s.round_number} — ${escapeHtml(sessionTrackLabel(s))}${s.has_override ? " ★ (Overridden)" : ""}</option>`
+      )
+      .join("");
+    sel.value = curVal;
+
+    const badge = $("awOverrideSavedBadge");
+    if (badge) {
+      badge.classList.remove("hidden");
+      clearTimeout(awOverrideSavedTimer);
+      awOverrideSavedTimer = setTimeout(() => badge.classList.add("hidden"), 1800);
+    }
+  } catch (err) {
+    showToast(`Auto-save override failed: ${err}`, "error");
+  }
+}
+
+function renderAwardsOverrideList() {
+  const listEl = $("awOverrideList");
+  const entries = state.awardsOverrideEntries || [];
+  if (!entries.length) {
+    listEl.innerHTML = `<div class="empty-state" style="padding:20px;"><p>No drivers in this race session.</p></div>`;
+    return;
+  }
+
+  listEl.innerHTML = entries
+    .map((e, idx) => {
+      const newPos = idx + 1;
+      const offPos = e.official_finish_pos;
+      const clsTag = e.league_class
+        ? `<span class="class-badge ${e.league_class === "GTD Pro" ? "class-pro" : "class-gtd"}" style="font-size:10px;padding:1px 5px;">${escapeHtml(e.league_class)}</span>`
+        : "";
+      const inactTag = e.active === false ? `<span class="badge badge-prov">INACTIVE</span>` : "";
+
+      return `
+        <div class="override-row"
+             draggable="true"
+             data-driver-key="${escapeHtml(e.driver_key)}"
+             data-official-pos="${offPos}"
+             data-index="${idx}">
+          <div class="override-grip" title="Drag to reorder">⋮⋮</div>
+          <div class="override-pos-badge">P${newPos}</div>
+          <div class="override-drv-main">
+            <div class="override-drv-name">
+              <span>${escapeHtml(e.driver_name)}</span>
+              ${clsTag}
+              ${inactTag}
+            </div>
+            <div class="override-drv-sub">${escapeHtml(e.car_name || "Race Entry")}</div>
+          </div>
+          <div><span class="override-delta-pill same">Official P${offPos}</span></div>
+          <div class="override-stats-col">
+            Start P${e.start_pos ?? "?"} · ${e.incidents}x · ${e.laps_completed}L
+          </div>
+          <div class="override-nudge-btns">
+            <button type="button" class="override-nudge-btn btn-ov-up" data-index="${idx}" title="Move up 1 position">▲</button>
+            <button type="button" class="override-nudge-btn btn-ov-down" data-index="${idx}" title="Move down 1 position">▼</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  syncOverrideRowVisuals();
+
+  // Wire in-place DOM drag-and-drop so the dragged node stays attached (zero WebView2 drag cancel!)
+  let draggedRow = null;
+  let dragChanged = false;
+  listEl.querySelectorAll(".override-row").forEach((row) => {
+    row.addEventListener("dragstart", (ev) => {
+      draggedRow = row;
+      dragChanged = false;
+      state.awardsOverrideDragKey = row.dataset.driverKey;
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", row.dataset.driverKey);
+      requestAnimationFrame(() => row.classList.add("is-dragging"));
+    });
+
+    row.addEventListener("dragover", (ev) => {
+      if (!draggedRow || draggedRow === row) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+
+      const rect = row.getBoundingClientRect();
+      const after = ev.clientY > rect.top + rect.height / 2;
+      if (after) {
+        if (row.nextSibling !== draggedRow) {
+          listEl.insertBefore(draggedRow, row.nextSibling);
+          dragChanged = true;
+          syncOverrideRowVisuals();
+        }
+      } else {
+        if (row.previousSibling !== draggedRow) {
+          listEl.insertBefore(draggedRow, row);
+          dragChanged = true;
+          syncOverrideRowVisuals();
+        }
+      }
+    });
+
+    row.addEventListener("drop", (ev) => {
+      if (!draggedRow) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+
+    row.addEventListener("dragend", () => {
+      if (draggedRow) draggedRow.classList.remove("is-dragging");
+      draggedRow = null;
+      state.awardsOverrideDragKey = null;
+      syncOverrideRowVisuals();
+      if (dragChanged) {
+        dragChanged = false;
+        autoSaveAwardsOverride();
+      }
+    });
+  });
+
+  listEl.querySelectorAll(".btn-ov-up").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const row = btn.closest(".override-row");
+      if (row && row.previousElementSibling) {
+        listEl.insertBefore(row, row.previousElementSibling);
+        syncOverrideRowVisuals();
+        autoSaveAwardsOverride();
+      }
+    });
+  });
+
+  listEl.querySelectorAll(".btn-ov-down").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const row = btn.closest(".override-row");
+      if (row && row.nextElementSibling) {
+        listEl.insertBefore(row.nextElementSibling, row);
+        syncOverrideRowVisuals();
+        autoSaveAwardsOverride();
+      }
+    });
+  });
+}
+
+function renderAwardsCards(awards) {
+  const grid = $("awardsCardsGrid");
+  grid.innerHTML = awards
+    .map((aw) => {
+      const winners = aw.winners && aw.winners.length ? aw.winners : aw.winner ? [aw.winner] : [];
+      const winner = winners[0] || null;
+      const isSelected = state.awardsTab === aw.id;
+      const isTie = Boolean(aw.has_tie && winners.length > 1);
+      const topRows = (aw.leaderboard || []).slice(0, Math.max(3, winners.length));
+      const minPill = aw.uses_min_races
+        ? `<span class="badge badge-prov" title="Requires at least ${aw.min_races_applied} race(s)${aw.excludes_top3 ? " · Top-3 Podium ineligible" : ""}">Min ${aw.min_races_applied}r${aw.excludes_top3 ? " · No Top 3" : ""}</span>`
+        : `<span class="badge badge-prov" title="Season total across all rounds">Season Total</span>`;
+
+      let winnerHtml = "";
+      if (!winner) {
+        winnerHtml = `
+          <div class="award-winner-box">
+            <div class="award-winner-label"><span>No Eligible Winner</span></div>
+            <div class="award-winner-car" style="margin:6px 0 0;">Lower the Minimum Races slider or check session / Top-3 selections.</div>
+          </div>`;
+      } else if (isTie) {
+        const coWinnersRows = winners
+          .map(
+            (w) => `
+            <div class="award-cowinner-item">
+              <span class="award-cowinner-name" title="${escapeHtml(w.driver_name)}">${escapeHtml(w.driver_name)}</span>
+              <span class="award-cowinner-car" title="${escapeHtml(w.car_name || state.awardsClass)}">${escapeHtml(w.car_name || `${w.races_count}r`)}</span>
+            </div>`
+          )
+          .join("");
+        winnerHtml = `
+          <div class="award-winner-box">
+            <div class="award-winner-label">
+              <span>🥇 Co-Winners (${winners.length}-Way Tie)</span>
+              <span class="badge badge-amber">TIE</span>
+            </div>
+            <div class="award-cowinner-list">${coWinnersRows}</div>
+            <div class="award-winner-stat">
+              <span class="award-hero-val">${escapeHtml(winner.primary_display)}</span>
+              <span class="award-secondary-val">All ${winners.length} tied winners shown</span>
+            </div>
+          </div>`;
+      } else {
+        winnerHtml = `
+          <div class="award-winner-box">
+            <div class="award-winner-label">
+              <span>🥇 Projected Winner</span>
+              <span>${winner.races_count} ${winner.races_count === 1 ? "race" : "races"}</span>
+            </div>
+            <div class="award-winner-name" title="${escapeHtml(winner.driver_name)}">${escapeHtml(winner.driver_name)}</div>
+            <div class="award-winner-car">${escapeHtml(winner.car_name || state.awardsClass)}</div>
+            <div class="award-winner-stat">
+              <span class="award-hero-val">${escapeHtml(winner.primary_display)}</span>
+              <span class="award-secondary-val">${escapeHtml(winner.secondary_display)}</span>
+            </div>
+          </div>`;
+      }
+
+      const podiumHtml = topRows.length > 1
+        ? `<div class="award-podium-list">
+            ${topRows
+              .map(
+                (row) => `
+              <div class="award-podium-row">
+                <div class="award-podium-row-left">
+                  <span class="award-podium-rank">${row.is_winner ? (isTie ? "T1" : "#1") : `#${row.rank}`}</span>
+                  <span class="award-podium-name">${escapeHtml(row.driver_name)}</span>
+                </div>
+                <span class="award-podium-stat">${escapeHtml(row.primary_display)}</span>
+              </div>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
+      return `
+        <article class="award-card ${isSelected ? "selected" : ""}" data-award-id="${escapeHtml(aw.id)}" data-accent="${escapeHtml(aw.accent)}">
+          <div class="award-card-head">
+            <div class="award-card-title-group">
+              <div class="award-icon">${escapeHtml(aw.icon)}</div>
+              <div>
+                <div class="award-card-name">${escapeHtml(aw.name)}</div>
+                <div class="award-card-sub">${escapeHtml(aw.subtitle)}</div>
+              </div>
+            </div>
+            ${minPill}
+          </div>
+          ${winnerHtml}
+          ${podiumHtml}
+        </article>`;
+    })
+    .join("");
+
+  grid.querySelectorAll(".award-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.awardsTab = card.dataset.awardId;
+      syncAwardsTabButtons();
+      renderAwardsCards(state.awardsData.awards || []);
+      renderAwardsDetailTable(state.awardsData);
+    });
+  });
+}
+
+function syncAwardsTabButtons() {
+  document.querySelectorAll("#awardsDetailTabs .awards-tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.awardsTab === state.awardsTab);
+  });
+}
+
+function renderFinishSequenceHtml(history, worstFinish) {
+  if (!history || !history.length) return `<span style="color:var(--text-dim);">--</span>`;
+  return `<div class="finish-seq">${history
+    .map((r) => {
+      if (r.finish_pos === null || r.finish_pos === undefined) {
+        return `<span class="fin-chip" title="R${r.round_number} ${escapeHtml(r.track_name || r.event_name)}">--</span>`;
+      }
+      const cls = [];
+      if (r.finish_pos === 1) cls.push("fin-win");
+      else if (r.finish_pos <= 3) cls.push("fin-podium");
+      if (worstFinish !== null && worstFinish !== undefined && r.finish_pos === worstFinish && history.length > 1) {
+        cls.push("fin-worst");
+      }
+      if (r.is_pole) cls.push("fin-pole");
+      const tip = `R${r.round_number} ${r.track_name || r.event_name}: Start P${r.start_pos ?? "?"} → Fin P${r.finish_pos} (${r.incidents}x)`;
+      return `<span class="fin-chip ${cls.join(" ")}" title="${escapeHtml(tip)}">P${r.finish_pos}</span>`;
+    })
+    .join("")}</div>`;
+}
+
+function renderAwardsDetailTable(data) {
+  syncAwardsTabButtons();
+  const q = state.awardsSearch.trim().toLowerCase();
+  const tab = state.awardsTab;
+  const thead = $("awardsThead");
+  const tbody = $("awardsTbody");
+  const metaBar = $("awardsTabMetaBar");
+
+  if (tab === "matrix") {
+    metaBar.classList.add("hidden");
+    let drivers = (data.drivers || []).filter((d) => {
+      if (state.awardsFilter === "eligible" && !d.eligible) return false;
+      if (q) {
+        const hay = `${d.driver_name} ${d.car_name || ""} ${d.cust_id || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sf = state.awardsSortField;
+    const dir = state.awardsSortAsc ? 1 : -1;
+    drivers.sort((a, b) => {
+      const va = a[sf];
+      const vb = b[sf];
+      if (typeof va === "string" || typeof vb === "string") {
+        return String(va || "zzz").localeCompare(String(vb || "zzz")) * dir;
+      }
+      const na = va === null || va === undefined ? (dir > 0 ? 999999 : -999999) : Number(va);
+      const nb = vb === null || vb === undefined ? (dir > 0 ? 999999 : -999999) : Number(vb);
+      return (na - nb) * dir;
+    });
+
+    thead.innerHTML = `
+      <tr>
+        <th data-aw-sort="driver_name">Driver</th>
+        <th data-aw-sort="races_count" class="num">Races</th>
+        <th data-aw-sort="poles" class="num">Poles</th>
+        <th data-aw-sort="wins" class="num">Wins</th>
+        <th data-aw-sort="avg_incidents" class="num">Avg Inc</th>
+        <th data-aw-sort="avg_pos_delta" class="num">Avg +/-</th>
+        <th data-aw-sort="worst_finish" class="num">Worst Fin</th>
+        <th data-aw-sort="avg_finish_pos" class="num">Avg Fin</th>
+        <th>Season Finishes (Blue underline = Pole · Red = Worst)</th>
+      </tr>`;
+
+    thead.querySelectorAll("th[data-aw-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const f = th.dataset.awSort;
+        if (state.awardsSortField === f) {
+          state.awardsSortAsc = !state.awardsSortAsc;
+        } else {
+          state.awardsSortField = f;
+          state.awardsSortAsc =
+            f === "driver_name" ||
+            f === "avg_incidents" ||
+            f === "worst_finish" ||
+            f === "avg_finish_pos";
+        }
+        renderAwardsDetailTable(state.awardsData);
+      });
+    });
+
+    tbody.innerHTML = drivers.length
+      ? drivers
+          .map((d) => {
+            const deltaCls =
+              d.avg_pos_delta === null
+                ? ""
+                : d.avg_pos_delta > 0
+                  ? "delta-pos"
+                  : d.avg_pos_delta < 0
+                    ? "delta-neg"
+                    : "";
+            return `
+            <tr style="${d.eligible ? "" : "opacity:0.6;"}">
+              <td>
+                <div class="driver-cell-name">
+                  <span>${escapeHtml(d.driver_name)}</span>
+                  ${
+                    d.in_top3_podium
+                      ? `<span class="badge badge-amber" title="Championship Top-3 Podium (ineligible for Surgeon, Infiltrator, Mr./Mrs. Consistent & Best-of-the-Rest)">${d.podium_rank === 1 ? "🥇 1ST" : d.podium_rank === 2 ? "🥈 2ND" : "🥉 3RD"}</span>`
+                      : ""
+                  }
+                  ${d.eligible ? "" : `<span class="badge badge-prov" title="Below minimum ${data.min_races} race(s) for average/consistency awards">&lt; MIN</span>`}
+                </div>
+                <div class="driver-cell-sub">${escapeHtml(d.car_name || data.award_class)}</div>
+              </td>
+              <td class="num"><strong>${d.races_count}</strong> / ${data.total_races}</td>
+              <td class="num" style="color:${d.poles > 0 ? "#7dd3fc" : "var(--text-dim)"};font-weight:${d.poles > 0 ? "700" : "400"};">${d.poles}</td>
+              <td class="num" style="color:${d.wins > 0 ? "#fcd34d" : "var(--text-dim)"};font-weight:${d.wins > 0 ? "700" : "400"};">
+                <div>${d.wins}</div>
+                <div class="score-sub">${d.podiums} pod</div>
+              </td>
+              <td class="num">
+                <div><strong>${d.avg_incidents.toFixed(2)}x</strong></div>
+                <div class="score-sub">${d.total_incidents}x (${d.inc_per_lap.toFixed(3)}/L)</div>
+              </td>
+              <td class="num ${deltaCls}">
+                <div><strong>${d.avg_pos_delta !== null ? `${d.avg_pos_delta >= 0 ? "+" : ""}${d.avg_pos_delta.toFixed(2)}` : "--"}</strong></div>
+                <div class="score-sub">${d.total_pos_delta >= 0 ? "+" : ""}${d.total_pos_delta} tot</div>
+              </td>
+              <td class="num">
+                <div><strong>${d.worst_finish !== null ? `P${d.worst_finish}` : "--"}</strong></div>
+                <div class="score-sub">Best ${d.best_finish !== null ? `P${d.best_finish}` : "--"}</div>
+              </td>
+              <td class="num">${d.avg_finish_pos !== null ? `P${d.avg_finish_pos.toFixed(2)}` : "--"}</td>
+              <td>${renderFinishSequenceHtml(d.history, d.worst_finish)}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="9" style="text-align:center;color:var(--text-dim);padding:24px;">No drivers match the current filter.</td></tr>`;
+    return;
+  }
+
+  // Individual Award Contender Leaderboard
+  const aw = (data.awards || []).find((a) => a.id === tab);
+  if (!aw) return;
+
+  metaBar.classList.remove("hidden");
+  const podiumExclNote =
+    aw.excludes_top3 && aw.podium_excluded_count > 0
+      ? ` · Top-3 excluded: <strong>${escapeHtml((aw.podium_excluded_names || []).join(", "))}</strong>`
+      : aw.excludes_top3
+        ? " · Top-3 Podium ineligible"
+        : "";
+  metaBar.innerHTML = `
+    <div>
+      <strong>${escapeHtml(aw.name)}</strong> — ${escapeHtml(aw.subtitle)}
+      ${aw.uses_min_races ? ` · <span style="color:#fde68a;">Min ${aw.min_races_applied} race(s)</span> (${aw.ineligible_count} excluded)` : " · Full-season total"}${podiumExclNote}
+    </div>
+    <div style="color:var(--text-dim);">${escapeHtml(aw.tiebreaker_note)}</div>`;
+
+  let rows = (aw.leaderboard || []).filter((r) => {
+    if (!q) return true;
+    const hay = `${r.driver_name} ${r.car_name || ""} ${r.cust_id || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const detailHeader =
+    aw.id === "p1"
+      ? "Pole Rounds"
+      : aw.id === "clincher"
+        ? "Winning Rounds"
+        : aw.id === "surgeon"
+          ? "Incidents Breakdown"
+          : aw.id === "infiltrator"
+            ? "Avg Start → Avg Finish"
+            : "Season Finish Sequence (Worst Highlighted)";
+
+  thead.innerHTML = `
+    <tr>
+      <th class="num">#</th>
+      <th>Driver</th>
+      <th class="num">Races</th>
+      <th class="num">Award Metric</th>
+      <th>Tie-Breaker &amp; Context</th>
+      <th>${detailHeader}</th>
+    </tr>`;
+
+  tbody.innerHTML = rows.length
+    ? rows
+        .map((r) => {
+          let detailCell = "";
+          if (aw.id === "p1") {
+            detailCell = (r.pole_rounds || []).length
+              ? r.pole_rounds.map((lbl) => `<span class="fin-chip fin-podium">${escapeHtml(lbl)}</span>`).join(" ")
+              : "--";
+          } else if (aw.id === "clincher") {
+            detailCell = (r.win_rounds || []).length
+              ? r.win_rounds.map((lbl) => `<span class="fin-chip fin-win">${escapeHtml(lbl)}</span>`).join(" ")
+              : "--";
+          } else if (aw.id === "surgeon") {
+            detailCell = (r.history || [])
+              .map(
+                (h) =>
+                  `<span class="fin-chip ${h.incidents === 0 ? "fin-podium" : ""}" title="R${h.round_number} ${escapeHtml(h.track_name || h.event_name)}">R${h.round_number}: ${h.incidents}x</span>`
+              )
+              .join(" ");
+          } else if (aw.id === "infiltrator") {
+            detailCell = (r.history || [])
+              .map((h) => {
+                const d = h.pos_delta;
+                const dStr = d === null ? "--" : `${d >= 0 ? "+" : ""}${d}`;
+                const cls = d > 0 ? "fin-podium" : d < 0 ? "fin-worst" : "";
+                return `<span class="fin-chip ${cls}" title="R${h.round_number} ${escapeHtml(h.track_name || h.event_name)}: P${h.start_pos ?? "?"} → P${h.finish_pos ?? "?"}">R${h.round_number}: ${dStr}</span>`;
+              })
+              .join(" ");
+          } else {
+            detailCell = renderFinishSequenceHtml(r.history, r.worst_finish);
+          }
+
+          return `
+            <tr class="${r.is_winner ? "row-bubble" : ""}">
+              <td class="num" style="font-weight:700;color:${r.is_winner ? "#fde68a" : "var(--text-muted)"};">${r.rank === 1 ? "🥇" : r.rank === 2 ? "🥈" : r.rank === 3 ? "🥉" : r.rank}</td>
+              <td>
+                <div class="driver-cell-name">
+                  <span>${escapeHtml(r.driver_name)}</span>
+                  ${r.tie_on_primary ? `<span class="badge badge-amber">TIED</span>` : ""}
+                </div>
+                <div class="driver-cell-sub">${escapeHtml(r.car_name || data.award_class)}</div>
+              </td>
+              <td class="num">${r.races_count} / ${data.total_races}</td>
+              <td class="num"><strong>${escapeHtml(r.primary_display)}</strong></td>
+              <td style="color:var(--text-muted);font-size:12px;">${escapeHtml(r.secondary_display)}</td>
+              <td><div class="finish-seq">${detailCell}</div></td>
+            </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="6" style="text-align:center;color:var(--text-dim);padding:24px;">No eligible contenders for this award yet.</td></tr>`;
+}
+
+async function exportAwardsReport(fmt) {
+  try {
+    const res = await api().export_awards(
+      state.activeSeason,
+      fmt,
+      state.awardsClass,
+      state.awardsMinRaces,
+      state.awardsRespectInactive
+    );
+    if (fmt === "discord" && res.ok) {
+      $("discordModal").querySelector(".modal-header h2").textContent = "Discord Post-Season Awards";
+      $("discordTextarea").value = res.text;
+      openModal("discordModal");
+    } else if (res.ok && res.path) {
+      showToast(`Exported awards report to ${res.path}`, "success");
+    }
+  } catch (err) {
+    showToast(`Awards export failed: ${err}`, "error");
+  }
+}
+
 function syncPreseasonControls(cfg) {
   const wp = Number(cfg.weight_pace ?? 70);
   const wi = Number(cfg.weight_irating ?? 30);
@@ -1328,6 +2350,17 @@ function syncPreseasonControls(cfg) {
   $("psPctWIrating").textContent = `(${pi.toFixed(0)}%)`;
   $("psWbPace").style.width = `${pp}%`;
   $("psWbIrating").style.width = `${pi}%`;
+
+  const psIrOn = wi > 0;
+  if (psIrOn) {
+    try { localStorage.setItem("eor_last_ps_irating_weight", String(Math.round(wi))); } catch (_) {}
+  }
+  const psIrToggle = $("togglePsIncludeIrating");
+  if (psIrToggle) {
+    psIrToggle.checked = psIrOn;
+    $("psIrToggleState").textContent = psIrOn ? "ON" : "OFF";
+    $("psIrToggleWrap").classList.toggle("is-on", psIrOn);
+  }
 
   $("ps_pace_metric").value = cfg.pace_metric || "best_lap";
   $("ps_pace_ceiling_pct").value = cfg.pace_ceiling_pct ?? 4.0;
@@ -2217,6 +3250,7 @@ function getPowerRankingRenderOptions() {
     colorMode: $("prColorSelect").value || "manufacturer",
     layout: cls === "GT3" ? $("prLayoutSelect").value : "ladder",
     showSubScores: $("prShowSubScores").checked,
+    showManufacturerLogos: $("prShowLogos").checked,
     customTitle: $("prTitleInput").value.trim(),
     isSingleRace: scopeVal !== "all",
     fileSlug,
@@ -2287,11 +3321,172 @@ function bindEvents() {
   });
 
   // Import triggers
-  $("btnImportFile").addEventListener("click", () => triggerFileImport());
+  $("btnImportFile").addEventListener("click", () => {
+    if (state.workspace === "awards") {
+      triggerBatchSeasonUpload();
+    } else {
+      triggerFileImport();
+    }
+  });
   $("btnEmptyImport").addEventListener("click", () => triggerFileImport("race"));
   $("btnSessionsImport").addEventListener("click", () => triggerFileImport("race"));
   $("btnPsEmptyImport").addEventListener("click", () => triggerFileImport("preseason"));
   $("btnPsSessionsImport").addEventListener("click", () => triggerFileImport("preseason"));
+
+  // Post-Season Awards event bindings
+  document.querySelectorAll("#awardsClassButtons .award-cls-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.awardsClass = btn.dataset.awardClass;
+      refreshAwards();
+    });
+  });
+
+  let awardsSliderTimer = null;
+  $("awardsMinRacesSlider").addEventListener("input", (e) => {
+    const val = Number(e.target.value) || 1;
+    state.awardsMinRaces = val;
+    $("awardsMinRacesVal").textContent = String(val);
+    const tot = (state.awardsData && state.awardsData.total_races) || val;
+    $("awardsMinRacesBadge").textContent = `${val} / ${tot}`;
+    clearTimeout(awardsSliderTimer);
+    awardsSliderTimer = setTimeout(() => refreshAwards(), 60);
+  });
+
+  $("btnAwardsMin1").addEventListener("click", () => {
+    state.awardsMinRaces = 1;
+    refreshAwards();
+  });
+  $("btnAwardsMinHalf").addEventListener("click", () => {
+    const tot = (state.awardsData && state.awardsData.total_races) || 1;
+    state.awardsMinRaces = Math.max(1, Math.ceil(tot / 2));
+    refreshAwards();
+  });
+  $("btnAwardsMinAll").addEventListener("click", () => {
+    const tot = (state.awardsData && state.awardsData.total_races) || 1;
+    state.awardsMinRaces = Math.max(1, tot);
+    refreshAwards();
+  });
+
+  $("awardsRespectInactive").addEventListener("change", (e) => {
+    state.awardsRespectInactive = e.target.checked;
+    refreshAwards();
+  });
+
+  $("btnAwardsBatchUpload").addEventListener("click", triggerBatchSeasonUpload);
+  $("btnAwardsStageUpload").addEventListener("click", triggerBatchSeasonUpload);
+  $("btnAwardsEmptyBatch").addEventListener("click", triggerBatchSeasonUpload);
+  $("btnAwardsOpenOverride").addEventListener("click", () => openAwardsOverrideModal());
+  $("btnAwardsOpenPng").addEventListener("click", openAwardsGraphicStudio);
+
+  // Awards-Only Result Override modal controls (auto-save on every move / edit)
+  $("awOverrideSessionSelect").addEventListener("change", (e) => {
+    loadAwardsOverrideSession(Number(e.target.value));
+  });
+
+  $("awOverrideNote").addEventListener("input", () => {
+    clearTimeout(awOverrideNoteTimer);
+    awOverrideNoteTimer = setTimeout(() => autoSaveAwardsOverride(), 260);
+  });
+  $("awOverrideNote").addEventListener("change", () => autoSaveAwardsOverride());
+
+  $("btnAwOverrideResetOfficial").addEventListener("click", () => {
+    state.awardsOverrideEntries.sort(
+      (a, b) => a.official_finish_pos - b.official_finish_pos
+    );
+    $("awOverrideNote").value = "";
+    renderAwardsOverrideList();
+    autoSaveAwardsOverride();
+  });
+  $("btnAwardsStagePng").addEventListener("click", openAwardsGraphicStudio);
+  $("btnAwardsManualPng").addEventListener("click", openAwardsGraphicStudio);
+  $("btnAwardsExportDiscord").addEventListener("click", () => exportAwardsReport("discord"));
+  $("btnAwardsStageDiscord").addEventListener("click", () => exportAwardsReport("discord"));
+  $("btnAwardsExportCsv").addEventListener("click", () => exportAwardsReport("csv"));
+
+  // Manual Championship Podium & Special Award controls (auto-save to SQLite)
+  [
+    "awManualFirst",
+    "awManualSecond",
+    "awManualThird",
+    "awManualRookie",
+    "awManualBestOfRest",
+  ].forEach((id) => {
+    $(id).addEventListener("change", () => saveManualAwardsNow(true));
+  });
+  $("awManualTeam").addEventListener("input", scheduleManualAwardsSave);
+  $("awManualTeam").addEventListener("change", () => saveManualAwardsNow(true));
+
+  $("btnAwardsManualClear").addEventListener("click", async () => {
+    $("awManualFirst").value = "";
+    $("awManualSecond").value = "";
+    $("awManualThird").value = "";
+    $("awManualTeam").value = "";
+    $("awManualRookie").value = "";
+    $("awManualBestOfRest").value = "";
+    await saveManualAwardsNow(false);
+  });
+
+  // Awards PNG Studio controls
+  [
+    "awPngThemeSelect",
+    "awPngColorSelect",
+    "awPngIncludeStats",
+    "awPngShowSub",
+    "awPngShowLogos",
+  ].forEach((id) => {
+    $(id).addEventListener("change", renderAwardsGraphicPreview);
+  });
+  $("awPngTitleInput").addEventListener("input", renderAwardsGraphicPreview);
+
+  $("btnSaveAwPng").addEventListener("click", async () => {
+    if (!state.awardsData) return;
+    const safeName = `EOR_${state.awardsData.award_class}_PostSeason_Awards_${state.activeSeason}`
+      .replace(/[^a-zA-Z0-9_-]+/g, "_")
+      .replace(/_+/g, "_");
+    const dataUrl = $("awPrCanvas").toDataURL("image/png");
+    try {
+      const res = await api().save_png_base64(`${safeName}.png`, dataUrl);
+      if (res && res.ok && res.path) {
+        showToast(`Saved Post-Season Awards PNG to ${res.path}`, "success");
+      }
+    } catch (err) {
+      showToast(`Failed to save Awards PNG: ${err}`, "error");
+    }
+  });
+
+  $("btnCopyAwPng").addEventListener("click", async () => {
+    try {
+      const blob = await new Promise((resolve) => $("awPrCanvas").toBlob(resolve, "image/png"));
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      showToast("Awards graphic copied! Paste directly into Discord with Ctrl+V.", "success");
+    } catch (err) {
+      showToast("Clipboard image copy unavailable — use Save Awards Graphic (.png) instead.", "error");
+    }
+  });
+
+  document.querySelectorAll("#awardsDetailTabs .awards-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.awardsTab = btn.dataset.awardsTab;
+      if (state.awardsData) {
+        renderAwardsCards(state.awardsData.awards || []);
+        renderAwardsDetailTable(state.awardsData);
+      }
+    });
+  });
+
+  $("awardsDriverSearch").addEventListener("input", (e) => {
+    state.awardsSearch = e.target.value;
+    if (state.awardsData) renderAwardsDetailTable(state.awardsData);
+  });
+
+  document.querySelectorAll("#awardsFilterChips .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.querySelectorAll("#awardsFilterChips .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.awardsFilter = chip.dataset.filter;
+      if (state.awardsData) renderAwardsDetailTable(state.awardsData);
+    });
+  });
 
   // Sample loaders
   const loadSampleSeason = async () => {
@@ -2310,15 +3505,24 @@ function bindEvents() {
       showToast(`Failed to load sample pre-season test: ${err}`, "error");
     }
   };
-  $("btnLoadSample").addEventListener("click", () => {
+  $("btnLoadSample").addEventListener("click", async () => {
     if (state.workspace === "preseason") {
-      loadSamplePreseason();
+      await loadSamplePreseason();
+    } else if (state.workspace === "awards") {
+      await loadSampleSeason();
+      state.awardsClass = "GT3";
+      await refreshAwards();
     } else {
-      loadSampleSeason();
+      await loadSampleSeason();
     }
   });
   $("btnEmptySample").addEventListener("click", loadSampleSeason);
   $("btnPsEmptySample").addEventListener("click", loadSamplePreseason);
+  $("btnAwardsEmptyDemo").addEventListener("click", async () => {
+    await loadSampleSeason();
+    state.awardsClass = "GT3";
+    await refreshAwards();
+  });
 
   // Import modal controls
   $("importModeSelect").addEventListener("change", toggleImportModeFields);
@@ -2360,6 +3564,45 @@ function bindEvents() {
     }
   });
 
+  // Sliding iRating ON/OFF toggles (remembers prior non-zero iRating weight)
+  $("toggleIncludeIrating").addEventListener("change", async (e) => {
+    const enabled = e.target.checked;
+    if (enabled) {
+      let restored = 10;
+      try {
+        const saved = Number(localStorage.getItem("eor_last_irating_weight"));
+        if (saved > 0) restored = saved;
+      } catch (_) {}
+      $("weight_irating").value = restored;
+    } else {
+      const cur = Number($("weight_irating").value);
+      if (cur > 0) {
+        try { localStorage.setItem("eor_last_irating_weight", String(Math.round(cur))); } catch (_) {}
+      }
+      $("weight_irating").value = 0;
+    }
+    await commitConfigSave();
+  });
+
+  $("togglePsIncludeIrating").addEventListener("change", async (e) => {
+    const enabled = e.target.checked;
+    if (enabled) {
+      let restored = 30;
+      try {
+        const saved = Number(localStorage.getItem("eor_last_ps_irating_weight"));
+        if (saved > 0) restored = saved;
+      } catch (_) {}
+      $("ps_weight_irating").value = restored;
+    } else {
+      const cur = Number($("ps_weight_irating").value);
+      if (cur > 0) {
+        try { localStorage.setItem("eor_last_ps_irating_weight", String(Math.round(cur))); } catch (_) {}
+      }
+      $("ps_weight_irating").value = 0;
+    }
+    await commitPreseasonSave();
+  });
+
   // Scope selectors (Full Season vs Singular Race / Test)
   $("seasonScopeSelect").addEventListener("change", (e) => {
     state.seasonScope = e.target.value;
@@ -2381,6 +3624,7 @@ function bindEvents() {
   $("prLayoutSelect").addEventListener("change", renderPowerRankingPreview);
   $("prColorSelect").addEventListener("change", renderPowerRankingPreview);
   $("prShowSubScores").addEventListener("change", renderPowerRankingPreview);
+  $("prShowLogos").addEventListener("change", renderPowerRankingPreview);
   $("prTitleInput").addEventListener("input", renderPowerRankingPreview);
 
   $("btnSavePrPng").addEventListener("click", async () => {
@@ -2419,8 +3663,16 @@ function bindEvents() {
   document.querySelectorAll("#exportDropdown button").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const fmt = btn.dataset.export;
+      if (state.workspace === "awards" && fmt === "png") {
+        openAwardsGraphicStudio();
+        return;
+      }
+      if (state.workspace === "awards" && (fmt === "discord" || fmt === "csv")) {
+        exportAwardsReport(fmt);
+        return;
+      }
       if (fmt === "png") {
-        openPowerRankingStudio(state.workspace);
+        openPowerRankingStudio(state.workspace === "preseason" ? "preseason" : "season");
         return;
       }
       const activeScope = state.workspace === "preseason" ? state.psScope : state.seasonScope;
@@ -2429,11 +3681,12 @@ function bindEvents() {
         const res = await api().export_standings(
           state.activeSeason,
           fmt,
-          state.workspace,
+          state.workspace === "preseason" ? "preseason" : "season",
           sessionId,
           state.activeClass
         );
         if (fmt === "discord" && res.ok) {
+          $("discordModal").querySelector(".modal-header h2").textContent = "Discord Roster Announcement";
           $("discordTextarea").value = res.text;
           openModal("discordModal");
         } else if (res.ok && res.path) {
@@ -2829,24 +4082,45 @@ function bindEvents() {
     if (e.key === "Enter") $("btnPromptConfirm").click();
   });
 
-  // Drag-and-drop CSV/JSON anywhere on window
+  // Drag-and-drop CSV/JSON anywhere on window (ignores internal element drags like Result Override reordering)
+  function isFileDrag(e) {
+    if (state.awardsOverrideDragKey) return false;
+    const types = e.dataTransfer && e.dataTransfer.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  }
+
   let dragDepth = 0;
   window.addEventListener("dragenter", (e) => {
+    if (!isFileDrag(e)) return;
     e.preventDefault();
     dragDepth++;
     $("dropOverlay").classList.remove("hidden");
   });
-  window.addEventListener("dragover", (e) => e.preventDefault());
-  window.addEventListener("dragleave", () => {
+  window.addEventListener("dragover", (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!isFileDrag(e)) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) $("dropOverlay").classList.add("hidden");
   });
   window.addEventListener("drop", (e) => {
+    if (!isFileDrag(e)) return;
     e.preventDefault();
     dragDepth = 0;
     $("dropOverlay").classList.add("hidden");
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (!file) return;
+    const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (!files.length) return;
+
+    // Multi-file drop (anywhere) or any drop while in Awards workspace -> batch import
+    if (files.length > 1 || state.workspace === "awards") {
+      handleBatchDroppedFiles(files);
+      return;
+    }
+
+    const file = files[0];
     const reader = new FileReader();
     reader.onload = async () => {
       try {

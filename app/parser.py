@@ -711,19 +711,19 @@ def parse_iracing_json(
     if not target_rows:
         raise ValueError("No driver result entries found in the JSON file.")
 
-    # Detect 0-indexed positions in iRacing JSON
+    # Detect 0-indexed positions in iRacing JSON (ignoring negative placeholders like -1)
     fin_vals = [
-        _parse_int(r.get("finish_position"))
-        for r in target_rows
-        if r.get("finish_position") is not None
+        v
+        for v in (_parse_int(r.get("finish_position")) for r in target_rows)
+        if v is not None and v >= 0
     ]
     start_vals = [
-        _parse_int(r.get("starting_position"))
-        for r in target_rows
-        if r.get("starting_position") is not None
+        v
+        for v in (_parse_int(r.get("starting_position")) for r in target_rows)
+        if v is not None and v >= 0
     ]
-    fin_zero_based = bool(fin_vals) and min(v for v in fin_vals if v is not None) == 0
-    start_zero_based = bool(start_vals) and min(v for v in start_vals if v is not None) == 0
+    fin_zero_based = bool(fin_vals) and min(fin_vals) == 0
+    start_zero_based = bool(start_vals) and min(start_vals) == 0
 
     raw_entries: list[RaceEntry] = []
     for r in target_rows:
@@ -734,11 +734,17 @@ def parse_iracing_json(
         dkey = make_driver_key(cid, dname)
 
         fin_pos = _parse_int(r.get("finish_position"))
-        if fin_pos is not None and fin_zero_based:
-            fin_pos += 1
+        if fin_pos is not None:
+            if fin_pos < 0:
+                fin_pos = None
+            elif fin_zero_based:
+                fin_pos += 1
         start_pos = _parse_int(r.get("starting_position"))
-        if start_pos is not None and start_zero_based:
-            start_pos += 1
+        if start_pos is not None:
+            if start_pos < 0:
+                start_pos = None
+            elif start_zero_based:
+                start_pos += 1
 
         qraw = r.get("best_qual_lap_time") or r.get("qualify_time")
         qtime = parse_lap_time(qraw, iracing_ten_thousandths=_looks_like_ten_thousandths(qraw))

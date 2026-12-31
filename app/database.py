@@ -380,11 +380,35 @@ class Database:
                         "DELETE FROM settings WHERE key = ?",
                         (f"{prefix}{clean_old}",),
                     )
+            # Migrate manual post-season awards keys for renamed season
+            ma_rows = conn.execute(
+                "SELECT key, value_json FROM settings WHERE key LIKE ?",
+                (f"manual_awards:{clean_old}:%",),
+            ).fetchall()
+            for mr in ma_rows:
+                suffix = mr["key"][len(f"manual_awards:{clean_old}:") :]
+                new_key = f"manual_awards:{clean_new}:{suffix}"
+                conn.execute(
+                    """
+                    INSERT INTO settings(key, value_json) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                    """,
+                    (new_key, mr["value_json"]),
+                )
+                conn.execute("DELETE FROM settings WHERE key = ?", (mr["key"],))
             conn.execute("DELETE FROM seasons WHERE name = ?", (clean_old,))
         return clean_new
 
     def delete_season(self, name: str) -> None:
         with self._connect() as conn:
+            sess_rows = conn.execute(
+                "SELECT id FROM sessions WHERE season_name = ?", (name,)
+            ).fetchall()
+            for sr in sess_rows:
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?",
+                    (f"awards_order_override:{sr['id']}",),
+                )
             conn.execute("DELETE FROM seasons WHERE name = ?", (name,))
             conn.execute(
                 "DELETE FROM settings WHERE key IN (?, ?, ?, ?)",
@@ -394,6 +418,10 @@ class Database:
                     f"config:GTP:{name}",
                     f"preseason_config:{name}",
                 ),
+            )
+            conn.execute(
+                "DELETE FROM settings WHERE key LIKE ?",
+                (f"manual_awards:{name}:%",),
             )
             cur = conn.execute("SELECT COUNT(*) FROM seasons")
             if cur.fetchone()[0] == 0:
@@ -664,6 +692,10 @@ class Database:
     def delete_session(self, session_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?",
+                (f"awards_order_override:{session_id}",),
+            )
 
     def update_entry(self, entry_id: int, updates: dict[str, Any]) -> None:
         allowed = {
@@ -1370,6 +1402,145 @@ class Database:
                     (json.dumps(custom),),
                 )
         return self.get_presets()
+
+    def get_manual_awards(
+        self, season_name: str, award_class: str = "GTP"
+    ) -> dict[str, str]:
+        """Load saved manual post-season awards (1st/2nd/3rd, Team Champion, Rookie, Best-of-the-Rest)."""
+        defaults = {
+            "first_place_key": "",
+            "second_place_key": "",
+            "third_place_key": "",
+            "team_champion": "",
+            "rookie_of_year_key": "",
+            "best_of_rest_key": "",
+        }
+        key = f"manual_awards:{season_name}:{award_class}"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            if not row:
+                return defaults
+            try:
+                stored = json.loads(row["value_json"])
+            except Exception:
+                return defaults
+            if not isinstance(stored, dict):
+                return defaults
+            for k in defaults:
+                if k in stored and stored[k] is not None:
+                    defaults[k] = str(stored[k]).strip()
+            return defaults
+
+    def save_manual_awards(
+        self,
+        season_name: str,
+        award_class: str,
+        manual_awards: dict[str, Any],
+    ) -> dict[str, str]:
+        """Persist manual post-season awards for one (season, award_class)."""
+        allowed = (
+            "first_place_key",
+            "second_place_key",
+            "third_place_key",
+            "team_champion",
+            "rookie_of_year_key",
+            "best_of_rest_key",
+        )
+        cleaned = {
+            k: str(manual_awards.get(k) or "").strip() for k in allowed
+        }
+        key = f"manual_awards:{season_name}:{award_class}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings(key, value_json) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (key, json.dumps(cleaned)),
+            )
+        return cleaned
+
+    def get_awards_order_override(self, session_id: int) -> Optional[dict[str, Any]]:
+        """Load an awards-only finishing-order override for one session (does not alter Distribution)."""
+        key = f"awards_order_override:{int(session_id)}"
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                data = json.loads(row["value_json"])
+            except Exception:
+                return None
+            if not isinstance(data, dict) or not isinstance(data.get("finish_order"), list):
+                return None
+            return {
+                "finish_order": [str(k) for k in data["finish_order"] if k],
+                "note": str(data.get("note") or "").strip(),
+            }
+
+    def get_awards_order_overrides_for_sessions(
+        self, session_ids: list[int]
+    ) -> dict[int, dict[str, Any]]:
+        """Batch-load awards-only finishing-order overrides keyed by session_id."""
+        valid_ids = [int(sid) for sid in session_ids if sid is not None]
+        if not valid_ids:
+            return {}
+        keys = [f"awards_order_override:{sid}" for sid in valid_ids]
+        placeholders = ",".join("?" for _ in keys)
+        out: dict[int, dict[str, Any]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT key, value_json FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+            for r in rows:
+                try:
+                    sid = int(r["key"].split(":", 1)[1])
+                    data = json.loads(r["value_json"])
+                except Exception:
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("finish_order"), list):
+                    out[sid] = {
+                        "finish_order": [str(k) for k in data["finish_order"] if k],
+                        "note": str(data.get("note") or "").strip(),
+                    }
+        return out
+
+    def save_awards_order_override(
+        self,
+        session_id: int,
+        finish_order: list[str],
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Persist an awards-only finishing-order override for one session."""
+        cleaned_order: list[str] = []
+        seen: set[str] = set()
+        for dk in finish_order or []:
+            s = str(dk or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned_order.append(s)
+        payload = {"finish_order": cleaned_order, "note": str(note or "").strip()}
+        key = f"awards_order_override:{int(session_id)}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings(key, value_json) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                """,
+                (key, json.dumps(payload)),
+            )
+        return payload
+
+    def clear_awards_order_override(self, session_id: int) -> None:
+        """Delete an awards-only finishing-order override so the round reverts to official iRacing order."""
+        key = f"awards_order_override:{int(session_id)}"
+        with self._connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
     @staticmethod
     def _row_to_entry(r: sqlite3.Row) -> RaceEntry:

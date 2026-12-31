@@ -11,8 +11,8 @@
   <div id="dropOverlay" class="drop-overlay hidden">
     <div class="drop-overlay-card">
       <div class="drop-icon">⬇</div>
-      <h2>Drop iRacing Result File</h2>
-      <p>Supports iRacing CSV and JSON exports (Race or Qualifying)</p>
+      <h2>Drop iRacing Result File(s)</h2>
+      <p>Drop a single file to preview, or drop an entire season of JSON / CSV files to batch-import automatically</p>
     </div>
   </div>
 
@@ -40,6 +40,7 @@
         <button class="mode-btn mode-lmp2" data-view="LMP2">LMP2 <span class="tab-pill" id="pillClassLMP2">0</span></button>
         <button class="mode-btn mode-gtp" data-view="GTP">GTP <span class="tab-pill" id="pillClassGTP">0</span></button>
         <button class="mode-btn" data-view="preseason">Pre-Season <span class="tab-pill" id="preseasonTabPill">0</span></button>
+        <button class="mode-btn mode-awards" data-view="awards">🏆 Awards</button>
       </div>
     </div>
 
@@ -112,7 +113,7 @@
           <input type="range" id="weight_racecraft" min="0" max="100" step="1" value="25" class="range-racecraft" />
         </div>
 
-        <div class="slider-group">
+        <div class="slider-group" id="iratingSliderGroup">
           <div class="slider-label">
             <span><i class="dot dot-irating"></i> iRating</span>
             <span class="slider-val"><strong id="valWIrating">10</strong> <small id="pctWIrating">(10%)</small></span>
@@ -324,6 +325,12 @@
           <span class="panel-hint" id="seasonScopeMeta"></span>
         </div>
         <div class="scope-bar-right">
+          <label class="ir-toggle-control is-on" id="irToggleWrap" title="Toggle iRating ON/OFF in driver scores (remembers your configured iRating weight)">
+            <span class="ir-toggle-label"><i class="dot dot-irating"></i>iRating</span>
+            <input type="checkbox" id="toggleIncludeIrating" class="switch-input" checked />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="ir-toggle-state" id="irToggleState">ON</span>
+          </label>
           <button id="btnOpenPowerRanking" class="btn btn-amber btn-sm">🏆 Power Ranking PNG</button>
         </div>
       </section>
@@ -708,6 +715,12 @@
           <span class="panel-hint" id="psScopeMeta"></span>
         </div>
         <div class="scope-bar-right">
+          <label class="ir-toggle-control is-on" id="psIrToggleWrap" title="Toggle iRating ON/OFF in pre-season ballpark scores (remembers your configured iRating weight)">
+            <span class="ir-toggle-label"><i class="dot dot-irating"></i>iRating</span>
+            <input type="checkbox" id="togglePsIncludeIrating" class="switch-input" checked />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="ir-toggle-state" id="psIrToggleState">ON</span>
+          </label>
           <button id="btnOpenPsPowerRanking" class="btn btn-amber btn-sm">🏆 Power Ranking PNG</button>
         </div>
       </section>
@@ -830,6 +843,215 @@
             <button id="btnPsSessionsImport" class="btn btn-primary btn-sm">+ Import Testing Session</button>
           </div>
           <div id="psSessionsList" class="sessions-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Post-Season Awards Workspace -->
+  <div id="awardsWorkspace" class="workspace hidden">
+    <!-- Left Control Rail: Awards -->
+    <aside class="control-rail">
+      <!-- Award Class Switcher -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Award Class</h2>
+          <span class="badge badge-amber" id="awardsActiveClassBadge">GTP</span>
+        </div>
+
+        <div class="awards-class-grid" id="awardsClassButtons">
+          <button class="award-cls-btn active" data-award-class="GTP">
+            <span>GTP</span>
+            <span class="tab-pill" id="awPillGTP">0</span>
+          </button>
+          <button class="award-cls-btn" data-award-class="LMP2">
+            <span>LMP2</span>
+            <span class="tab-pill" id="awPillLMP2">0</span>
+          </button>
+          <button class="award-cls-btn" data-award-class="GT3">
+            <span>GT3 (All)</span>
+            <span class="tab-pill" id="awPillGT3">0</span>
+          </button>
+          <button class="award-cls-btn" data-award-class="GTD Pro">
+            <span>GTD Pro</span>
+            <span class="tab-pill" id="awPillGTDPro">0</span>
+          </button>
+          <button class="award-cls-btn" data-award-class="GTD">
+            <span>GTD</span>
+            <span class="tab-pill" id="awPillGTD">0</span>
+          </button>
+        </div>
+
+        <div id="awardsClassHint" class="info-note" style="margin-top: 8px;">
+          Calculates season awards from all included GTP race sessions.
+        </div>
+      </section>
+
+      <!-- Minimum Races Eligibility Slider (1..X) -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Min Races Eligibility</h2>
+          <span class="badge badge-amber" id="awardsMinRacesBadge">1 / 1</span>
+        </div>
+
+        <div class="slider-group" style="margin-bottom: 6px;">
+          <div class="slider-label">
+            <span>Minimum Races Started</span>
+            <span class="slider-val"><strong id="awardsMinRacesVal">1</strong> <small id="awardsMinRacesMax">of 1</small></span>
+          </div>
+          <input type="range" id="awardsMinRacesSlider" min="1" max="1" step="1" value="1" class="range-amber" />
+          <div class="awards-slider-ticks">
+            <span>1 race</span>
+            <span id="awardsSliderMaxTick">1 race</span>
+          </div>
+        </div>
+
+        <div class="awards-quick-min">
+          <button id="btnAwardsMin1" class="btn btn-ghost btn-xs" title="Require at least 1 race">Min: 1</button>
+          <button id="btnAwardsMinHalf" class="btn btn-ghost btn-xs" title="Require at least half of uploaded races">Half</button>
+          <button id="btnAwardsMinAll" class="btn btn-ghost btn-xs" title="Require every uploaded race">All</button>
+        </div>
+
+        <label class="awards-checkbox-row" style="margin-top: 10px;">
+          <input type="checkbox" id="awardsRespectInactive" checked />
+          <span>Exclude Inactive Roster Drivers</span>
+        </label>
+
+        <div class="formula-box" id="awardsEligibilityNote" style="margin-top: 10px;">
+          Applies to <strong>ALL awards</strong> (including Poles &amp; Wins). Top-3 podium drivers are ineligible for Surgeon, Infiltrator, Mr./Mrs. Consistent, and Best-of-the-Rest.
+        </div>
+      </section>
+
+      <!-- Batch Season JSON Upload & Round Inclusion -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Season JSON Files</h2>
+          <span class="tab-pill" id="awardsRoundsCountPill">0</span>
+        </div>
+
+        <button id="btnAwardsBatchUpload" class="btn btn-primary" style="width: 100%; margin-bottom: 8px;">
+          + Upload Season JSONs (Batch)
+        </button>
+        <p class="info-note" style="margin-bottom: 10px;">
+          Select multiple iRacing season JSON/CSV files at once (or drag &amp; drop them onto the window). Multi-class files auto-route into GTP, LMP2, and GT3.
+        </p>
+
+        <div id="awardsRoundsList" class="awards-rounds-list"></div>
+      </section>
+
+      <!-- Awards Export Actions -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Export Awards</h2>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 7px;">
+          <button id="btnAwardsOpenPng" class="btn btn-amber" style="width: 100%;">🏆 Export Awards Graphic (.png)</button>
+          <button id="btnAwardsExportDiscord" class="btn btn-secondary" style="width: 100%;">📋 Copy Discord Awards Post</button>
+          <button id="btnAwardsExportCsv" class="btn btn-ghost" style="width: 100%;">⬇ Export Awards Report (.csv)</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Right Stage: Awards -->
+    <main class="main-stage">
+      <section class="scope-bar">
+        <div class="scope-bar-left">
+          <span class="scope-label">Post-Season Awards</span>
+          <span class="awards-stage-title" id="awardsStageTitle">Season 1 · GTP</span>
+          <span class="panel-hint" id="awardsStageMeta">0 races · 0 drivers</span>
+        </div>
+        <div class="scope-bar-right">
+          <button id="btnAwardsStageUpload" class="btn btn-primary btn-sm">+ Upload Season JSONs</button>
+          <button id="btnAwardsOpenOverride" class="btn btn-secondary btn-sm" title="Drag to re-order finishing positions for Awards only (e.g. post-race penalties)">⇅ Override Results</button>
+          <button id="btnAwardsStagePng" class="btn btn-amber btn-sm">🏆 Awards PNG</button>
+          <button id="btnAwardsStageDiscord" class="btn btn-ghost btn-sm">📋 Discord Post</button>
+        </div>
+      </section>
+
+      <!-- Empty State -->
+      <section id="awardsEmptyState" class="panel empty-state hidden">
+        <div class="empty-icon">🏆</div>
+        <h3 id="awardsEmptyTitle">No Race JSONs Loaded for GTP Yet</h3>
+        <p id="awardsEmptyDesc">Upload your season's iRacing JSON (or CSV) race files in one batch, or switch to a class that already has imported rounds.</p>
+        <div class="empty-actions">
+          <button id="btnAwardsEmptyBatch" class="btn btn-primary">+ Upload Season JSONs (Batch)</button>
+          <button id="btnAwardsEmptyDemo" class="btn btn-secondary">Load 3-Round Demo Season</button>
+        </div>
+      </section>
+
+      <!-- Championship Podium & Manual Special Awards -->
+      <section id="awardsManualPanel" class="panel awards-manual-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Championship Podium &amp; Special Awards</h2>
+            <span class="panel-hint">Saved automatically per season &amp; class · Included in PNG graphic, Discord post, and CSV export</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="badge badge-gtd hidden" id="awardsManualSavedBadge">Saved</span>
+            <button id="btnAwardsManualClear" class="btn btn-ghost btn-xs" title="Clear manual selections for this class">Clear</button>
+            <button id="btnAwardsManualPng" class="btn btn-amber btn-xs">🏆 Preview PNG</button>
+          </div>
+        </div>
+
+        <div class="awards-manual-grid">
+          <label class="field-label manual-award-field medal-gold">
+            <span>🥇 1st Place Champion</span>
+            <select id="awManualFirst" class="select-input select-sm"></select>
+          </label>
+          <label class="field-label manual-award-field medal-silver">
+            <span>🥈 2nd Place</span>
+            <select id="awManualSecond" class="select-input select-sm"></select>
+          </label>
+          <label class="field-label manual-award-field medal-bronze">
+            <span>🥉 3rd Place</span>
+            <select id="awManualThird" class="select-input select-sm"></select>
+          </label>
+          <label class="field-label manual-award-field medal-team">
+            <span>🏁 Team Champion (Manual Entry)</span>
+            <input type="text" id="awManualTeam" class="text-input" placeholder="Enter winning team name…" />
+          </label>
+          <label class="field-label manual-award-field medal-rookie">
+            <span>🌟 Rookie of the Year</span>
+            <select id="awManualRookie" class="select-input select-sm"></select>
+          </label>
+          <label class="field-label manual-award-field medal-botr">
+            <span>🔥 Best-of-the-Rest Award <small style="color:var(--text-dim);font-weight:500;">(Excludes Top 3)</small></span>
+            <select id="awManualBestOfRest" class="select-input select-sm"></select>
+          </label>
+        </div>
+      </section>
+
+      <!-- 5 Post-Season Award Trophy Cards -->
+      <section id="awardsCardsGrid" class="awards-cards-grid"></section>
+
+      <!-- Detailed Breakdown Table -->
+      <section id="awardsDetailPanel" class="panel table-panel">
+        <div class="tabs-bar">
+          <div class="tabs-left" id="awardsDetailTabs">
+            <button class="awards-tab-btn tab-btn active" data-awards-tab="matrix">All Drivers Matrix</button>
+            <button class="awards-tab-btn tab-btn" data-awards-tab="p1">P1 Award</button>
+            <button class="awards-tab-btn tab-btn" data-awards-tab="clincher">Clincher</button>
+            <button class="awards-tab-btn tab-btn" data-awards-tab="surgeon">Surgeon</button>
+            <button class="awards-tab-btn tab-btn" data-awards-tab="infiltrator">Infiltrator</button>
+            <button class="awards-tab-btn tab-btn" data-awards-tab="mr_consistent">Mr./Mrs. Consistent</button>
+          </div>
+
+          <div class="roster-controls">
+            <input type="search" id="awardsDriverSearch" placeholder="Search driver or car…" class="search-input" />
+            <div class="filter-chips" id="awardsFilterChips">
+              <button class="chip active" data-filter="all">All</button>
+              <button class="chip chip-amber" data-filter="eligible">Eligible Only</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="awardsTabMetaBar" class="awards-tab-meta hidden"></div>
+
+        <div class="table-wrap" id="awardsTableWrap">
+          <table class="data-table" id="awardsTable">
+            <thead id="awardsThead"></thead>
+            <tbody id="awardsTbody"></tbody>
+          </table>
         </div>
       </section>
     </main>
@@ -1140,6 +1362,12 @@
               Show Sub-Scores
             </span>
           </label>
+          <label class="field-label" style="justify-content:flex-end;">
+            <span style="display:flex;align-items:center;gap:7px;cursor:pointer;padding:6px 0;color:var(--text);">
+              <input type="checkbox" id="prShowLogos" checked style="width:15px;height:15px;cursor:pointer;" />
+              Show Manufacturer Logos
+            </span>
+          </label>
         </div>
 
         <div class="pr-preview-wrap">
@@ -1150,6 +1378,110 @@
         <button class="btn btn-ghost" data-close-modal="powerRankingModal">Close</button>
         <button id="btnCopyPrPng" class="btn btn-secondary">Copy Image to Clipboard</button>
         <button id="btnSavePrPng" class="btn btn-primary">Save Power Ranking (.png)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Post-Season Awards Graphic Studio (PNG) -->
+  <div id="awardsGraphicModal" class="modal hidden">
+    <div class="modal-card modal-xl">
+      <div class="modal-header">
+        <div>
+          <h2>Post-Season Awards Graphic Studio (PNG)</h2>
+          <span class="panel-hint">Championship Podium, Team Champion, Special Honors &amp; Season Stat Awards (2x HiDPI PNG)</span>
+        </div>
+        <button class="icon-btn" data-close-modal="awardsGraphicModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="pr-controls-grid">
+          <label class="field-label">
+            <span>Graphic Style</span>
+            <select id="awPngThemeSelect" class="select-input">
+              <option value="imsa_class">IMSA Class Gradient (Official)</option>
+              <option value="dark">Dark Telemetry</option>
+            </select>
+          </label>
+          <label class="field-label" id="awPngColorWrap">
+            <span>Row Colors</span>
+            <select id="awPngColorSelect" class="select-input">
+              <option value="manufacturer">Manufacturer Colors</option>
+              <option value="accent">Award Accent Colors</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Banner Title Override (optional)</span>
+            <input type="text" id="awPngTitleInput" class="text-input" placeholder="Auto (e.g. GTP POST-SEASON AWARDS — SEASON 1)" />
+          </label>
+          <label class="field-label" style="justify-content:flex-end;">
+            <span style="display:flex;align-items:center;gap:7px;cursor:pointer;padding:6px 0;color:var(--text);">
+              <input type="checkbox" id="awPngIncludeStats" checked style="width:15px;height:15px;cursor:pointer;" />
+              Include 5 Stat Awards
+            </span>
+          </label>
+          <label class="field-label" style="justify-content:flex-end;">
+            <span style="display:flex;align-items:center;gap:7px;cursor:pointer;padding:6px 0;color:var(--text);">
+              <input type="checkbox" id="awPngShowSub" checked style="width:15px;height:15px;cursor:pointer;" />
+              Show Stat Sub-Pills
+            </span>
+          </label>
+          <label class="field-label" style="justify-content:flex-end;">
+            <span style="display:flex;align-items:center;gap:7px;cursor:pointer;padding:6px 0;color:var(--text);">
+              <input type="checkbox" id="awPngShowLogos" checked style="width:15px;height:15px;cursor:pointer;" />
+              Show Manufacturer Logos
+            </span>
+          </label>
+        </div>
+
+        <div class="pr-preview-wrap">
+          <canvas id="awPrCanvas" class="pr-canvas"></canvas>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="awardsGraphicModal">Close</button>
+        <button id="btnCopyAwPng" class="btn btn-secondary">Copy Image to Clipboard</button>
+        <button id="btnSaveAwPng" class="btn btn-primary">Save Awards Graphic (.png)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Override Race Results (Awards Only — Drag to Reorder) -->
+  <div id="awardsOverrideModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <h2>Override Race Results</h2>
+            <span class="badge badge-amber">AWARDS ONLY</span>
+            <span class="badge badge-gtd hidden" id="awOverrideSavedBadge">Saved</span>
+          </div>
+          <span class="panel-hint" id="awOverrideSub">Drag any driver row to adjust post-race finishing order · Auto-saves immediately · Distribution &amp; Power Rankings stay untouched</span>
+        </div>
+        <button class="icon-btn" data-close-modal="awardsOverrideModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="override-toolbar">
+          <label class="field-label" style="flex:1;min-width:220px;">
+            <span>Select Race Round</span>
+            <select id="awOverrideSessionSelect" class="select-input"></select>
+          </label>
+          <label class="field-label" style="flex:1.4;min-width:220px;">
+            <span>Post-Race Steward Note (optional)</span>
+            <input type="text" id="awOverrideNote" class="text-input" placeholder="e.g., Post-race +10s penalty drops P1 to P3" />
+          </label>
+        </div>
+
+        <div class="override-info-strip">
+          <span id="awOverrideStatusText">Drag rows up or down (or use ▲/▼) to re-order finishing positions. Changes auto-save immediately.</span>
+          <button id="btnAwOverrideResetOfficial" class="btn btn-ghost btn-xs">↺ Reset to Official Order</button>
+        </div>
+
+        <div id="awOverrideList" class="override-drag-list"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;">
+        <span class="panel-hint" id="awOverrideFooterHint">Auto-saves on every move · Affects Post-Season Awards only.</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-primary" data-close-modal="awardsOverrideModal">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -1175,6 +1507,7 @@
   </div>
 
   <script src="power_ranking.js"></script>
+  <script src="awards_graphic.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
